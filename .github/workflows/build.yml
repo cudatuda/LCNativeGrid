@@ -1,0 +1,22 @@
+name: Build iOS tweak
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build.sh
+      - run: |
+          file dist/LCNativeGrid.dylib
+          lipo -verify_arch arm64 dist/LCNativeGrid.dylib
+          codesign --verify --verbose=2 dist/LCNativeGrid.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LCNativeGrid
+          path: dist/LCNativeGrid.dylib
+          if-no-files-found: error
