@@ -368,17 +368,6 @@ static UIImage *NGIcon(NGEntry *entry) {
     return [UIImage systemImageNamed:@"app.fill"];
 }
 
-@interface NGSearchHeader : UICollectionReusableView
-@end
-@implementation NGSearchHeader
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    for (UIView *child in self.subviews) {
-        if ([child isKindOfClass:UISearchBar.class]) child.frame = CGRectInset(self.bounds, 0, 2);
-    }
-}
-@end
-
 @interface NGHeader : UICollectionReusableView
 @property(nonatomic,strong) UILabel *title;
 @end
@@ -484,7 +473,7 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic,weak) NGGrid *grid;
 @end
 
-@interface NGGrid : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate>
+@interface NGGrid : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
 @property(nonatomic,strong) UICollectionView *grid;
 @property(nonatomic,strong) UILabel *empty;
 @property(nonatomic,strong) NSArray<NGEntry *> *all;
@@ -517,10 +506,7 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic) CGFloat keyboardOverlap;
 @property(nonatomic,strong) UIRefreshControl *refresh;
 @property(nonatomic,strong) UIBarButtonItem *menuButton;
-@property(nonatomic,strong) UISearchBar *searchBar;
-@property(nonatomic,strong) NSMutableArray<UIView *> *hiddenNativeSearchViews;
 @property(nonatomic) BOOL didApplyInitialOffset;
-@property(nonatomic) CGFloat appliedTopInset;
 - (void)mountReplacing:(UIScrollView *)scroll;
 - (void)requestReload;
 - (void)showGrid;
@@ -737,19 +723,14 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.grid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     self.grid.backgroundColor = UIColor.systemBackgroundColor;
     self.grid.alwaysBounceVertical = YES;
-    self.grid.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.grid.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+    self.grid.contentInset = UIEdgeInsetsZero;
+    self.grid.scrollIndicatorInsets = UIEdgeInsetsZero;
+    self.grid.verticalScrollIndicatorInsets = UIEdgeInsetsZero;
     self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.grid.dataSource = self; self.grid.delegate = self;
     [self.grid registerClass:NGCell.class forCellWithReuseIdentifier:@"app"];
     [self.grid registerClass:NGHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"header"];
-    [self.grid registerClass:NGSearchHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"search"];
-    self.searchBar = [UISearchBar new];
-    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
-    self.searchBar.placeholder = @"Search";
-    self.searchBar.delegate = self;
-    self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    self.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
-    self.hiddenNativeSearchViews = [NSMutableArray new];
     self.refresh = [UIRefreshControl new];
     [self.refresh addTarget:self action:@selector(pulledRefresh) forControlEvents:UIControlEventValueChanged];
     self.grid.refreshControl = self.refresh;
@@ -759,7 +740,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.empty.numberOfLines = 0;
     self.empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.empty.adjustsFontForContentSizeCategory = YES;
-    self.empty.text = @"No matching apps\nTry a different search, or use the Apps menu for grid settings.";
+    self.empty.text = @"No matching apps\nUse the Apps search field, or the Apps menu for grid settings.";
     [self.view addSubview:self.grid];
     [self.view addSubview:self.empty];
     self.launchOverlay = [UIView new];
@@ -773,6 +754,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadNotification:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadNotification:) name:NSUserDefaultsDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(nativeSearchChanged:) name:UITextFieldTextDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(nativeSearchChanged:) name:UITextFieldTextDidEndEditingNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardChanged:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(contentSizeChanged:) name:UIContentSizeCategoryDidChangeNotification object:nil];
     self.watchers = [NSMutableArray new];
@@ -783,7 +765,6 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     for (dispatch_source_t source in self.watchers) dispatch_source_cancel(source);
-    for (UIView *view in self.hiddenNativeSearchViews) view.hidden = NO;
 }
 - (void)attachWatchers {
     if (![NSThread isMainThread]) {
@@ -848,35 +829,32 @@ static UIImage *NGIcon(NGEntry *entry) {
     NSInteger spacing = [NGPrefs() integerForKey:NGPrefSpacing];
     return spacing == 0 ? 6 : (spacing == 2 ? 18 : 12);
 }
-- (UIEdgeInsets)mirroredGridInsets {
-    UIEdgeInsets safe = self.view.safeAreaInsets;
-    UIEdgeInsets native = self.nativeScroll ? self.nativeScroll.adjustedContentInset : UIEdgeInsetsZero;
-    // Use the real navigation-bar safe area. LiveContainer's native scroll inset
-    // also includes large-title / searchable space and pushes the grid too far down.
-    CGFloat top = safe.top;
-    CGFloat bottom = MAX(safe.bottom, native.bottom) + self.keyboardOverlap;
-    if (top < 1 && self.host.navigationController.navigationBar && !self.host.navigationController.navigationBarHidden) {
-        CGRect bar = [self.view convertRect:self.host.navigationController.navigationBar.bounds fromView:self.host.navigationController.navigationBar];
-        top = MAX(top, CGRectGetMaxY(bar));
+- (void)bindContentScrollView:(UIScrollView *)scroll {
+    UIViewController *host = self.host;
+    if (!host || !scroll) return;
+    SEL s = @selector(setContentScrollView:forEdge:);
+    if (![host respondsToSelector:s]) return;
+    @try {
+        ((void(*)(id,SEL,id,NSDirectionalRectEdge))objc_msgSend)(host, s, scroll, NSDirectionalRectEdgeAll);
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNativeGrid %@] Skipped content scroll view bind: %@", NGVersion, exception.reason);
     }
-    return UIEdgeInsetsMake(MAX(0, top), 0, MAX(0, bottom), 0);
 }
 - (void)syncGridInsetsResetOffset:(BOOL)resetOffset {
-    UIEdgeInsets inset = [self mirroredGridInsets];
+    self.grid.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+    UIEdgeInsets inset = UIEdgeInsetsMake(0, 0, MAX(0, self.keyboardOverlap), 0);
     UIEdgeInsets current = self.grid.contentInset;
-    BOOL insetChanged = fabs(current.top - inset.top) > 0.5 || fabs(current.bottom - inset.bottom) > 0.5;
-    BOOL atTop = self.grid.contentOffset.y <= -self.appliedTopInset + 1.5;
+    BOOL insetChanged = fabs(current.bottom - inset.bottom) > 0.5 || fabs(current.top) > 0.5;
     if (insetChanged) {
         self.grid.contentInset = inset;
-        self.grid.scrollIndicatorInsets = inset;
-        self.grid.verticalScrollIndicatorInsets = UIEdgeInsetsMake(inset.top, 0, inset.bottom, 0);
+        self.grid.scrollIndicatorInsets = UIEdgeInsetsZero;
+        self.grid.verticalScrollIndicatorInsets = UIEdgeInsetsZero;
     }
-    BOOL shouldReset = resetOffset || !self.didApplyInitialOffset || (insetChanged && atTop);
+    BOOL shouldReset = resetOffset || !self.didApplyInitialOffset;
     if (shouldReset && !self.grid.dragging && !self.grid.decelerating && !self.refresh.refreshing) {
         [self.grid setContentOffset:CGPointMake(self.grid.contentOffset.x, -self.grid.adjustedContentInset.top) animated:NO];
         self.didApplyInitialOffset = YES;
     }
-    self.appliedTopInset = inset.top;
 }
 - (void)viewDidLayoutSubviews {
     if (![NSThread isMainThread]) {
@@ -890,15 +868,15 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (fabs(self.grid.frame.size.width - next.size.width) > 0.5) [self.grid.collectionViewLayout invalidateLayout];
     self.grid.frame = next;
     [self syncGridInsetsResetOffset:NO];
-    CGFloat emptyTop = self.appliedTopInset + 64;
+    CGFloat emptyTop = self.grid.adjustedContentInset.top + 24;
     self.empty.frame = CGRectMake(safe.left+24, emptyTop, MAX(0, b.size.width-safe.left-safe.right-48), 120);
     self.launchOverlay.frame = self.view.bounds;
     self.launchSpinner.center = CGPointMake(CGRectGetMidX(self.launchOverlay.bounds), CGRectGetMidY(self.launchOverlay.bounds));
     UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.grid.collectionViewLayout;
     layout.minimumLineSpacing = [self lineSpacing];
-    layout.headerReferenceSize = CGSizeZero;
+    layout.headerReferenceSize = [NGPrefs() boolForKey:NGPrefGrouped] ? CGSizeMake(next.size.width, 34) : CGSizeZero;
     [self installNavButton];
-    [self setNativeSearchHidden:!self.nativeMode];
+    if (!self.nativeMode) [self bindContentScrollView:self.grid];
 }
 - (void)viewWillAppear:(BOOL)animated {
     if (![NSThread isMainThread]) {
@@ -1042,42 +1020,16 @@ static UIImage *NGIcon(NGEntry *entry) {
         });
     });
 }
-- (void)collectNativeSearchViews:(UIView *)root into:(NSMutableArray<UIView *> *)views {
-    if (!root) return;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    while (queue.count) {
-        UIView *view = queue.lastObject;
-        [queue removeLastObject];
-        if (view == self.view || [view isDescendantOfView:self.view]) continue;
-        if ([view isKindOfClass:UISearchBar.class] && view != self.searchBar) {
-            if (![views containsObject:view]) [views addObject:view];
-            continue;
-        }
-        [queue addObjectsFromArray:view.subviews];
-    }
+- (UISearchController *)nativeSearchController {
+    UINavigationItem *item = self.host.navigationItem;
+    if (item.searchController) return item.searchController;
+    UINavigationItem *top = self.host.navigationController.navigationBar.topItem;
+    return top.searchController;
 }
-- (void)setNativeSearchHidden:(BOOL)hidden {
-    if (![NSThread isMainThread]) {
-        __weak NGGrid *weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf setNativeSearchHidden:hidden]; });
-        return;
-    }
-    @try {
-        if (!hidden) {
-            for (UIView *view in self.hiddenNativeSearchViews) view.hidden = NO;
-            [self.hiddenNativeSearchViews removeAllObjects];
-            return;
-        }
-        NSMutableArray<UIView *> *found = [NSMutableArray new];
-        [self collectNativeSearchViews:self.host.navigationController.navigationBar into:found];
-        [self collectNativeSearchViews:self.host.view into:found];
-        for (UIView *view in found) {
-            view.hidden = YES;
-            if (![self.hiddenNativeSearchViews containsObject:view]) [self.hiddenNativeSearchViews addObject:view];
-        }
-    } @catch (NSException *exception) {
-        (void)exception;
-    }
+- (UITextField *)nativeSearchTextField {
+    UISearchBar *bar = [self nativeSearchController].searchBar;
+    if ([bar.searchTextField isKindOfClass:UITextField.class]) return bar.searchTextField;
+    return nil;
 }
 - (void)syncNativeSearch {
     if (![NSThread isMainThread]) {
@@ -1085,9 +1037,11 @@ static UIImage *NGIcon(NGEntry *entry) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncNativeSearch]; });
         return;
     }
-    [self setNativeSearchHidden:!self.nativeMode];
-    if (self.searchBar && ![self.searchBar.text ?: @"" isEqualToString:self.query ?: @""]) {
-        self.searchBar.text = self.query ?: @"";
+    if (self.nativeMode) return;
+    NSString *text = [self nativeSearchTextField].text ?: [self nativeSearchController].searchBar.text ?: @"";
+    if (![self.query isEqualToString:text]) {
+        self.query = text;
+        [self applyFilter];
     }
 }
 - (void)nativeSearchChanged:(NSNotification *)note {
@@ -1097,29 +1051,20 @@ static UIImage *NGIcon(NGEntry *entry) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf nativeSearchChanged:retained]; });
         return;
     }
-    if (!self.nativeMode) [self setNativeSearchHidden:YES];
-}
-- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
-    self.query = searchText ?: @"";
+    if (self.nativeMode) return;
+    UITextField *field = note.object;
+    UITextField *native = [self nativeSearchTextField];
+    if (![field isKindOfClass:UITextField.class]) return;
+    if (native && field != native) return;
+    if (!native) {
+        UINavigationController *nav = self.host.navigationController;
+        if (nav.topViewController != self.host) return;
+        if (![field isKindOfClass:UISearchTextField.class]) return;
+    }
+    NSString *text = field.text ?: @"";
+    if ([self.query isEqualToString:text]) return;
+    self.query = text;
     [self applyFilter];
-}
-- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
-    [searchBar setShowsCancelButton:YES animated:YES];
-}
-- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
-    [searchBar resignFirstResponder];
-    [searchBar setShowsCancelButton:NO animated:YES];
-}
-- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
-    searchBar.text = @"";
-    self.query = @"";
-    [searchBar resignFirstResponder];
-    [searchBar setShowsCancelButton:NO animated:YES];
-    [self applyFilter];
-}
-- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
-    [self.searchBar resignFirstResponder];
-    [self.searchBar setShowsCancelButton:NO animated:YES];
 }
 - (void)applyFilter {
     if (![NSThread isMainThread]) {
@@ -1149,19 +1094,15 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     CGPoint offset = self.grid.contentOffset;
     self.empty.hidden = self.shown.count != 0;
-    BOOL searchEditing = self.searchBar.isFirstResponder;
     [self.grid reloadData];
     [self.grid layoutIfNeeded];
-    if (searchEditing) [self.searchBar becomeFirstResponder];
     CGFloat maxY = MAX(0, self.grid.contentSize.height - self.grid.bounds.size.height + self.grid.adjustedContentInset.bottom);
     offset.y = MIN(MAX(-self.grid.adjustedContentInset.top, offset.y), maxY);
     [self.grid setContentOffset:offset animated:NO];
 }
 - (NGEntry *)entryAtIndexPath:(NSIndexPath *)path {
-    if (path.section <= 0) return nil;
-    NSInteger appSection = path.section - 1;
-    if (appSection >= (NSInteger)self.sections.count) return nil;
-    NSArray *items = self.sections[appSection];
+    if (path.section >= (NSInteger)self.sections.count) return nil;
+    NSArray *items = self.sections[path.section];
     if (path.item >= (NSInteger)items.count) return nil;
     return items[path.item];
 }
@@ -1345,7 +1286,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     if (self.nativeMode) {
         self.view.hidden = YES;
-        [self setNativeSearchHidden:NO];
+        [self bindContentScrollView:scroll];
         if (!self.returnGesture) {
             self.returnGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showGrid)];
             self.returnGesture.numberOfTapsRequired = 2;
@@ -1374,7 +1315,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (self.returnGesture) { [scroll removeGestureRecognizer:self.returnGesture]; self.returnGesture = nil; }
     scroll.accessibilityElementsHidden = YES;
     self.view.hidden = NO;
-    [self setNativeSearchHidden:YES];
+    [self bindContentScrollView:self.grid];
     [self syncGridInsetsResetOffset:YES];
     [self syncNativeSearch];
     [self requestReload];
@@ -1410,11 +1351,10 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     [self cancelLaunchKeepingGrid:YES];
     [self.view endEditing:YES];
-    [self.searchBar resignFirstResponder];
     self.nativeMode = YES;
     self.view.hidden = YES;
-    [self setNativeSearchHidden:NO];
     [self restoreNativeScroll];
+    [self bindContentScrollView:self.nativeScroll];
     if (self.nativeScroll) [self mountReplacing:self.nativeScroll];
     [self installNavButton];
 }
@@ -1444,20 +1384,10 @@ static UIImage *NGIcon(NGEntry *entry) {
     UIViewController *presenter = self.host ?: self;
     [presenter presentViewController:nav animated:YES completion:nil];
 }
-- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView {
-    return MAX((NSInteger)self.sections.count, 1) + 1;
-}
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView { return MAX((NSInteger)self.sections.count, 1); }
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section {
-    if (section <= 0 || section - 1 >= (NSInteger)self.sections.count) return 0;
-    return self.sections[section - 1].count;
-}
-- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout referenceSizeForHeaderInSection:(NSInteger)section {
-    CGFloat width = MAX(collectionView.bounds.size.width, 1);
-    if (section == 0) return CGSizeMake(width, 52);
-    if ([NGPrefs() boolForKey:NGPrefGrouped] && section - 1 < (NSInteger)self.sectionTitles.count && self.sectionTitles[section - 1].length) {
-        return CGSizeMake(width, 34);
-    }
-    return CGSizeZero;
+    if (section >= (NSInteger)self.sections.count) return 0;
+    return self.sections[section].count;
 }
 - (NSString *)captionForEntry:(NGEntry *)entry {
     if (!entry) return @"";
@@ -1472,21 +1402,8 @@ static UIImage *NGIcon(NGEntry *entry) {
     return name;
 }
 - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) {
-        NGSearchHeader *header = [collectionView dequeueReusableSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"search" forIndexPath:indexPath];
-        if (self.searchBar && self.searchBar.superview != header) {
-            [self.searchBar removeFromSuperview];
-            [header addSubview:self.searchBar];
-        }
-        if (self.searchBar) {
-            self.searchBar.frame = CGRectInset(header.bounds, 0, 2);
-            if (![self.searchBar.text ?: @"" isEqualToString:self.query ?: @""]) self.searchBar.text = self.query ?: @"";
-        }
-        return header;
-    }
     NGHeader *header = [collectionView dequeueReusableSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"header" forIndexPath:indexPath];
-    NSInteger appSection = indexPath.section - 1;
-    header.title.text = (appSection >= 0 && appSection < (NSInteger)self.sectionTitles.count) ? self.sectionTitles[appSection] : @"";
+    header.title.text = indexPath.section < (NSInteger)self.sectionTitles.count ? self.sectionTitles[indexPath.section] : @"";
     header.title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     return header;
 }
