@@ -367,6 +367,17 @@ static UIImage *NGIcon(NGEntry *entry) {
     return [UIImage systemImageNamed:@"app.fill"];
 }
 
+@interface NGSearchHeader : UICollectionReusableView
+@end
+@implementation NGSearchHeader
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    for (UIView *child in self.subviews) {
+        if ([child isKindOfClass:UISearchBar.class]) child.frame = CGRectInset(self.bounds, 0, 2);
+    }
+}
+@end
+
 @interface NGHeader : UICollectionReusableView
 @property(nonatomic,strong) UILabel *title;
 @end
@@ -472,7 +483,7 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic,weak) NGGrid *grid;
 @end
 
-@interface NGGrid : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+@interface NGGrid : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate>
 @property(nonatomic,strong) UICollectionView *grid;
 @property(nonatomic,strong) UILabel *empty;
 @property(nonatomic,strong) NSArray<NGEntry *> *all;
@@ -505,6 +516,8 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic) CGFloat keyboardOverlap;
 @property(nonatomic,strong) UIRefreshControl *refresh;
 @property(nonatomic,strong) UIBarButtonItem *menuButton;
+@property(nonatomic,strong) UISearchBar *searchBar;
+@property(nonatomic,strong) NSMutableArray<UIView *> *hiddenNativeSearchViews;
 @property(nonatomic) BOOL didApplyInitialOffset;
 @property(nonatomic) CGFloat appliedTopInset;
 - (void)mountReplacing:(UIScrollView *)scroll;
@@ -554,13 +567,59 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return section == 0 ? 4 : (section == 1 ? 3 : (section == 2 ? 3 : 1));
 }
-- (UITableViewCell *)choiceCell:(NSString *)title value:(NSString *)value {
+- (UIMenu *)choiceMenu:(NSArray<NSString *> *)options current:(NSInteger)current handler:(void(^)(NSInteger))handler {
+    __weak NGSettingsController *weakSelf = self;
+    NSMutableArray<UIAction *> *actions = [NSMutableArray new];
+    for (NSInteger i = 0; i < (NSInteger)options.count; i++) {
+        NSInteger index = i;
+        UIAction *action = [UIAction actionWithTitle:options[i] image:nil identifier:nil handler:^(__kindof UIAction *a) {
+            handler(index);
+            [weakSelf.tableView reloadData];
+            [weakSelf.grid applySettings];
+        }];
+        action.state = i == current ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    return [UIMenu menuWithTitle:@"" children:actions];
+}
+- (UITableViewCell *)choiceCell:(NSString *)title value:(NSString *)value menu:(UIMenu *)menu {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
     cell.textLabel.text = title;
     cell.detailTextLabel.text = value;
     cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    config.title = value;
+    config.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"];
+    config.imagePlacement = NSDirectionalRectEdgeTrailing;
+    config.imagePadding = 4;
+    config.baseForegroundColor = UIColor.secondaryLabelColor;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 0);
+    button.configuration = config;
+    button.showsMenuAsPrimaryAction = YES;
+    button.menu = menu;
+    button.accessibilityLabel = title;
+    button.accessibilityValue = value;
+    [button sizeToFit];
+    CGRect frame = button.bounds;
+    frame.size.width = MAX(frame.size.width, 88);
+    frame.size.height = MAX(frame.size.height, 32);
+    button.bounds = frame;
+    cell.accessoryView = button;
+    UIButton *rowButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    rowButton.showsMenuAsPrimaryAction = YES;
+    rowButton.menu = menu;
+    rowButton.translatesAutoresizingMaskIntoConstraints = NO;
+    rowButton.accessibilityElementsHidden = YES;
+    [cell.contentView addSubview:rowButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [rowButton.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
+        [rowButton.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor],
+        [rowButton.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
+        [rowButton.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor]
+    ]];
     return cell;
 }
 - (UITableViewCell *)toggleCell:(NSString *)title key:(NSString *)key {
@@ -587,20 +646,54 @@ static UIImage *NGIcon(NGEntry *entry) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     if (path.section == 0) {
-        if (path.row == 0) return [self choiceCell:@"Portrait Columns" value:[self columnsLabel:[NGPrefs() integerForKey:NGPrefPortraitColumns]]];
-        if (path.row == 1) return [self choiceCell:@"Landscape / iPad Columns" value:[self columnsLabel:[NGPrefs() integerForKey:NGPrefLandscapeColumns]]];
-        if (path.row == 2) return [self choiceCell:@"Icon Size" value:[self scaleLabel:[NGPrefs() integerForKey:NGPrefIconScale]]];
-        return [self choiceCell:@"Grid Spacing" value:[self spacingLabel:[NGPrefs() integerForKey:NGPrefSpacing]]];
+        if (path.row == 0) {
+            NSInteger stored = [NGPrefs() integerForKey:NGPrefPortraitColumns];
+            NSInteger current = stored <= 0 ? 0 : stored - 2;
+            return [self choiceCell:@"Portrait Columns" value:[self columnsLabel:stored] menu:[self choiceMenu:@[@"Auto", @"3", @"4", @"5", @"6"] current:current handler:^(NSInteger i) {
+                [NGPrefs() setInteger:i == 0 ? 0 : i + 2 forKey:NGPrefPortraitColumns];
+            }]];
+        }
+        if (path.row == 1) {
+            NSInteger stored = [NGPrefs() integerForKey:NGPrefLandscapeColumns];
+            NSInteger current = stored <= 0 ? 0 : stored - 4;
+            return [self choiceCell:@"Landscape / iPad Columns" value:[self columnsLabel:stored] menu:[self choiceMenu:@[@"Auto", @"5", @"6", @"7", @"8"] current:current handler:^(NSInteger i) {
+                [NGPrefs() setInteger:i == 0 ? 0 : i + 4 forKey:NGPrefLandscapeColumns];
+            }]];
+        }
+        if (path.row == 2) {
+            NSInteger current = [NGPrefs() integerForKey:NGPrefIconScale];
+            return [self choiceCell:@"Icon Size" value:[self scaleLabel:current] menu:[self choiceMenu:@[@"Compact", @"Normal", @"Large"] current:current handler:^(NSInteger i) {
+                [NGPrefs() setInteger:i forKey:NGPrefIconScale];
+            }]];
+        }
+        NSInteger current = [NGPrefs() integerForKey:NGPrefSpacing];
+        return [self choiceCell:@"Grid Spacing" value:[self spacingLabel:current] menu:[self choiceMenu:@[@"Compact", @"Normal", @"Spacious"] current:current handler:^(NSInteger i) {
+            [NGPrefs() setInteger:i forKey:NGPrefSpacing];
+        }]];
     }
     if (path.section == 1) {
         if (path.row == 0) return [self toggleCell:@"Show App Names" key:NGPrefShowNames];
-        if (path.row == 1) return [self choiceCell:@"Label Lines" value:[NSString stringWithFormat:@"%ld", (long)MAX(1, [NGPrefs() integerForKey:NGPrefLabelLines])]];
+        if (path.row == 1) {
+            NSInteger lines = MAX(1, [NGPrefs() integerForKey:NGPrefLabelLines]);
+            return [self choiceCell:@"Label Lines" value:[NSString stringWithFormat:@"%ld", (long)lines] menu:[self choiceMenu:@[@"1 Line", @"2 Lines"] current:lines - 1 handler:^(NSInteger i) {
+                [NGPrefs() setInteger:i + 1 forKey:NGPrefLabelLines];
+            }]];
+        }
         return [self toggleCell:@"Show Badges" key:NGPrefShowBadges];
     }
     if (path.section == 2) {
         if (path.row == 0) return [self toggleCell:@"Group Private / Shared" key:NGPrefGrouped];
-        if (path.row == 1) return [self choiceCell:@"Sort" value:[self sortLabel]];
-        return [self choiceCell:@"Default View" value:[[NGPrefs() stringForKey:NGPrefDefaultView] isEqualToString:@"list"] ? @"Native List" : @"Grid"];
+        if (path.row == 1) {
+            NSString *mode = [NGPrefs() stringForKey:NGPrefSortMode] ?: @"sync";
+            NSInteger current = [mode isEqualToString:@"alphabetical"] ? 1 : ([mode isEqualToString:@"last_launched"] ? 2 : ([mode isEqualToString:@"custom"] ? 3 : 0));
+            return [self choiceCell:@"Sort" value:[self sortLabel] menu:[self choiceMenu:@[@"Sync with LiveContainer", @"Alphabetical", @"Recently Launched", @"Custom"] current:current handler:^(NSInteger i) {
+                [NGPrefs() setObject:@[@"sync", @"alphabetical", @"last_launched", @"custom"][i] forKey:NGPrefSortMode];
+            }]];
+        }
+        BOOL list = [[NGPrefs() stringForKey:NGPrefDefaultView] isEqualToString:@"list"];
+        return [self choiceCell:@"Default View" value:list ? @"Native List" : @"Grid" menu:[self choiceMenu:@[@"Grid", @"Native List"] current:list ? 1 : 0 handler:^(NSInteger i) {
+            [NGPrefs() setObject:i == 1 ? @"list" : @"grid" forKey:NGPrefDefaultView];
+        }]];
     }
     return [self toggleCell:@"Haptic Feedback" key:NGPrefHaptics];
 }
@@ -614,61 +707,13 @@ static UIImage *NGIcon(NGEntry *entry) {
     [NGPrefs() setBool:toggle.on forKey:toggle.accessibilityIdentifier];
     [self.grid applySettings];
 }
-- (void)presentChoices:(NSString *)title options:(NSArray<NSString *> *)options current:(NSInteger)current handler:(void(^)(NSInteger))handler {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSInteger i = 0; i < (NSInteger)options.count; i++) {
-        NSString *label = options[i];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            handler(i);
-            [self.tableView reloadData];
-            [self.grid applySettings];
-        }];
-        [sheet addAction:action];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
-}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 0 && path.row == 0) {
-        NSInteger stored = [NGPrefs() integerForKey:NGPrefPortraitColumns];
-        NSInteger current = stored <= 0 ? 0 : stored - 2;
-        [self presentChoices:@"Portrait Columns" options:@[@"Auto", @"3", @"4", @"5", @"6"] current:current handler:^(NSInteger i) {
-            [NGPrefs() setInteger:i == 0 ? 0 : i + 2 forKey:NGPrefPortraitColumns];
-        }];
-    } else if (path.section == 0 && path.row == 1) {
-        NSInteger stored = [NGPrefs() integerForKey:NGPrefLandscapeColumns];
-        NSInteger current = stored <= 0 ? 0 : stored - 4;
-        [self presentChoices:@"Landscape / iPad Columns" options:@[@"Auto", @"5", @"6", @"7", @"8"] current:current handler:^(NSInteger i) {
-            [NGPrefs() setInteger:i == 0 ? 0 : i + 4 forKey:NGPrefLandscapeColumns];
-        }];
-    } else if (path.section == 0 && path.row == 2) {
-        [self presentChoices:@"Icon Size" options:@[@"Compact", @"Normal", @"Large"] current:[NGPrefs() integerForKey:NGPrefIconScale] handler:^(NSInteger i) {
-            [NGPrefs() setInteger:i forKey:NGPrefIconScale];
-        }];
-    } else if (path.section == 0 && path.row == 3) {
-        [self presentChoices:@"Grid Spacing" options:@[@"Compact", @"Normal", @"Spacious"] current:[NGPrefs() integerForKey:NGPrefSpacing] handler:^(NSInteger i) {
-            [NGPrefs() setInteger:i forKey:NGPrefSpacing];
-        }];
-    } else if (path.section == 1 && path.row == 1) {
-        NSInteger lines = MAX(1, [NGPrefs() integerForKey:NGPrefLabelLines]);
-        [self presentChoices:@"Label Lines" options:@[@"1 Line", @"2 Lines"] current:lines - 1 handler:^(NSInteger i) {
-            [NGPrefs() setInteger:i + 1 forKey:NGPrefLabelLines];
-        }];
-    } else if (path.section == 2 && path.row == 1) {
-        NSString *mode = [NGPrefs() stringForKey:NGPrefSortMode] ?: @"sync";
-        NSInteger current = [mode isEqualToString:@"alphabetical"] ? 1 : ([mode isEqualToString:@"last_launched"] ? 2 : ([mode isEqualToString:@"custom"] ? 3 : 0));
-        [self presentChoices:@"Sort" options:@[@"Sync with LiveContainer", @"Alphabetical", @"Recently Launched", @"Custom"] current:current handler:^(NSInteger i) {
-            [NGPrefs() setObject:@[@"sync", @"alphabetical", @"last_launched", @"custom"][i] forKey:NGPrefSortMode];
-        }];
-    } else if (path.section == 2 && path.row == 2) {
-        BOOL list = [[NGPrefs() stringForKey:NGPrefDefaultView] isEqualToString:@"list"];
-        [self presentChoices:@"Default View" options:@[@"Grid", @"Native List"] current:list ? 1 : 0 handler:^(NSInteger i) {
-            [NGPrefs() setObject:i == 1 ? @"list" : @"grid" forKey:NGPrefDefaultView];
-        }];
-    }
+    UIView *accessory = [tableView cellForRowAtIndexPath:path].accessoryView;
+    if (![accessory isKindOfClass:UIButton.class]) return;
+    UIButton *button = (UIButton *)accessory;
+    SEL show = NSSelectorFromString(@"performPrimaryAction");
+    if ([button respondsToSelector:show]) ((void(*)(id,SEL))objc_msgSend)(button, show);
 }
 @end
 
@@ -696,6 +741,14 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.grid.dataSource = self; self.grid.delegate = self;
     [self.grid registerClass:NGCell.class forCellWithReuseIdentifier:@"app"];
     [self.grid registerClass:NGHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"header"];
+    [self.grid registerClass:NGSearchHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"search"];
+    self.searchBar = [UISearchBar new];
+    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    self.searchBar.placeholder = @"Search";
+    self.searchBar.delegate = self;
+    self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.hiddenNativeSearchViews = [NSMutableArray new];
     self.refresh = [UIRefreshControl new];
     [self.refresh addTarget:self action:@selector(pulledRefresh) forControlEvents:UIControlEventValueChanged];
     self.grid.refreshControl = self.refresh;
@@ -705,7 +758,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.empty.numberOfLines = 0;
     self.empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.empty.adjustsFontForContentSizeCategory = YES;
-    self.empty.text = @"No matching apps\nUse the Apps menu for grid settings or the native list.";
+    self.empty.text = @"No matching apps\nTry a different search, or use the Apps menu for grid settings.";
     [self.view addSubview:self.grid];
     [self.view addSubview:self.empty];
     self.launchOverlay = [UIView new];
@@ -729,6 +782,11 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     for (dispatch_source_t source in self.watchers) dispatch_source_cancel(source);
+    for (UIView *view in self.hiddenNativeSearchViews) {
+        view.hidden = NO;
+        view.alpha = 1;
+        view.userInteractionEnabled = YES;
+    }
 }
 - (void)attachWatchers {
     if (![NSThread isMainThread]) {
@@ -796,9 +854,9 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (UIEdgeInsets)mirroredGridInsets {
     UIEdgeInsets safe = self.view.safeAreaInsets;
     UIEdgeInsets native = self.nativeScroll ? self.nativeScroll.adjustedContentInset : UIEdgeInsetsZero;
-    // Nested sibling scroll views often receive adjustedContentInset.top == 0.
-    // Mirror the native list / safe area without adding the same inset twice.
-    CGFloat top = MAX(safe.top, native.top);
+    // Use the real navigation-bar safe area. LiveContainer's native scroll inset
+    // also includes large-title / searchable space and pushes the grid too far down.
+    CGFloat top = safe.top;
     CGFloat bottom = MAX(safe.bottom, native.bottom) + self.keyboardOverlap;
     if (top < 1 && self.host.navigationController.navigationBar && !self.host.navigationController.navigationBarHidden) {
         CGRect bar = [self.view convertRect:self.host.navigationController.navigationBar.bounds fromView:self.host.navigationController.navigationBar];
@@ -814,6 +872,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (insetChanged) {
         self.grid.contentInset = inset;
         self.grid.scrollIndicatorInsets = inset;
+        self.grid.verticalScrollIndicatorInsets = UIEdgeInsetsMake(inset.top, 0, inset.bottom, 0);
     }
     BOOL shouldReset = resetOffset || !self.didApplyInitialOffset || (insetChanged && atTop);
     if (shouldReset && !self.grid.dragging && !self.grid.decelerating && !self.refresh.refreshing) {
@@ -834,14 +893,15 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (fabs(self.grid.frame.size.width - next.size.width) > 0.5) [self.grid.collectionViewLayout invalidateLayout];
     self.grid.frame = next;
     [self syncGridInsetsResetOffset:NO];
-    CGFloat emptyTop = self.appliedTopInset + 24;
+    CGFloat emptyTop = self.appliedTopInset + 64;
     self.empty.frame = CGRectMake(safe.left+24, emptyTop, MAX(0, b.size.width-safe.left-safe.right-48), 120);
     self.launchOverlay.frame = self.view.bounds;
     self.launchSpinner.center = CGPointMake(CGRectGetMidX(self.launchOverlay.bounds), CGRectGetMidY(self.launchOverlay.bounds));
     UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.grid.collectionViewLayout;
     layout.minimumLineSpacing = [self lineSpacing];
-    layout.headerReferenceSize = [NGPrefs() boolForKey:NGPrefGrouped] ? CGSizeMake(next.size.width, 34) : CGSizeZero;
+    layout.headerReferenceSize = CGSizeZero;
     [self installNavButton];
+    [self setNativeSearchHidden:!self.nativeMode];
 }
 - (void)viewWillAppear:(BOOL)animated {
     if (![NSThread isMainThread]) {
@@ -985,17 +1045,45 @@ static UIImage *NGIcon(NGEntry *entry) {
         });
     });
 }
-- (UITextField *)nativeSearchField {
-    UINavigationBar *bar = self.host.navigationController.navigationBar;
-    if (!bar) return nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:bar];
+- (void)collectNativeSearchViews:(UIView *)root into:(NSMutableArray<UIView *> *)views {
+    if (!root) return;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
     while (queue.count) {
         UIView *view = queue.lastObject;
         [queue removeLastObject];
-        if ([view isKindOfClass:UISearchTextField.class]) return (UITextField *)view;
+        if (view == self.view || [view isDescendantOfView:self.view]) continue;
+        if ([view isKindOfClass:UISearchBar.class]) {
+            if (![views containsObject:view]) [views addObject:view];
+            continue;
+        }
         [queue addObjectsFromArray:view.subviews];
     }
-    return nil;
+}
+- (void)setNativeSearchHidden:(BOOL)hidden {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf setNativeSearchHidden:hidden]; });
+        return;
+    }
+    if (!hidden) {
+        for (UIView *view in self.hiddenNativeSearchViews) {
+            view.hidden = NO;
+            view.alpha = 1;
+            view.userInteractionEnabled = YES;
+        }
+        [self.hiddenNativeSearchViews removeAllObjects];
+        return;
+    }
+    NSMutableArray<UIView *> *found = [NSMutableArray new];
+    [self collectNativeSearchViews:self.host.navigationController.navigationBar into:found];
+    [self collectNativeSearchViews:self.host.view into:found];
+    [self collectNativeSearchViews:self.host.navigationController.view into:found];
+    for (UIView *view in found) {
+        view.hidden = YES;
+        view.alpha = 0;
+        view.userInteractionEnabled = NO;
+        if (![self.hiddenNativeSearchViews containsObject:view]) [self.hiddenNativeSearchViews addObject:view];
+    }
 }
 - (void)syncNativeSearch {
     if (![NSThread isMainThread]) {
@@ -1003,11 +1091,9 @@ static UIImage *NGIcon(NGEntry *entry) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncNativeSearch]; });
         return;
     }
-    UITextField *field = [self nativeSearchField];
-    NSString *text = field.text ?: @"";
-    if (![self.query isEqualToString:text]) {
-        self.query = text;
-        [self applyFilter];
+    [self setNativeSearchHidden:!self.nativeMode];
+    if (self.searchBar && ![self.searchBar.text ?: @"" isEqualToString:self.query ?: @""]) {
+        self.searchBar.text = self.query ?: @"";
     }
 }
 - (void)nativeSearchChanged:(NSNotification *)note {
@@ -1017,13 +1103,29 @@ static UIImage *NGIcon(NGEntry *entry) {
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf nativeSearchChanged:retained]; });
         return;
     }
-    UITextField *field = note.object;
-    if (![field isKindOfClass:UITextField.class]) return;
-    UINavigationController *nav = self.host.navigationController;
-    if (nav.topViewController != self.host) return;
-    if (![field isDescendantOfView:nav.navigationBar] && ![field isKindOfClass:UISearchTextField.class]) return;
-    self.query = field.text ?: @"";
+    if (!self.nativeMode) [self setNativeSearchHidden:YES];
+}
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    self.query = searchText ?: @"";
     [self applyFilter];
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    [searchBar setShowsCancelButton:YES animated:YES];
+}
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+    [searchBar setShowsCancelButton:NO animated:YES];
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    searchBar.text = @"";
+    self.query = @"";
+    [searchBar resignFirstResponder];
+    [searchBar setShowsCancelButton:NO animated:YES];
+    [self applyFilter];
+}
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    [self.searchBar resignFirstResponder];
+    [self.searchBar setShowsCancelButton:NO animated:YES];
 }
 - (void)applyFilter {
     if (![NSThread isMainThread]) {
@@ -1053,15 +1155,19 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     CGPoint offset = self.grid.contentOffset;
     self.empty.hidden = self.shown.count != 0;
+    BOOL searchEditing = self.searchBar.isFirstResponder;
     [self.grid reloadData];
     [self.grid layoutIfNeeded];
+    if (searchEditing) [self.searchBar becomeFirstResponder];
     CGFloat maxY = MAX(0, self.grid.contentSize.height - self.grid.bounds.size.height + self.grid.adjustedContentInset.bottom);
     offset.y = MIN(MAX(-self.grid.adjustedContentInset.top, offset.y), maxY);
     [self.grid setContentOffset:offset animated:NO];
 }
 - (NGEntry *)entryAtIndexPath:(NSIndexPath *)path {
-    if (path.section >= (NSInteger)self.sections.count) return nil;
-    NSArray *items = self.sections[path.section];
+    if (path.section <= 0) return nil;
+    NSInteger appSection = path.section - 1;
+    if (appSection >= (NSInteger)self.sections.count) return nil;
+    NSArray *items = self.sections[appSection];
     if (path.item >= (NSInteger)items.count) return nil;
     return items[path.item];
 }
@@ -1113,6 +1219,21 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (BOOL)isOurMenuButton:(UIBarButtonItem *)item {
     return item && (item == self.menuButton || item.tag == NGNavItemTag || [item.accessibilityIdentifier isEqualToString:NGNavItemID]);
 }
+- (void)addBarButton:(UIBarButtonItem *)button to:(NSMutableArray<UIBarButtonItem *> *)items {
+    if (button && ![items containsObject:button]) [items addObject:button];
+}
+- (NSArray<UIBarButtonItem *> *)existingRightItemsOnItem:(UINavigationItem *)item {
+    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray new];
+    if ([item respondsToSelector:@selector(trailingItemGroups)]) {
+        for (UIBarButtonItemGroup *group in item.trailingItemGroups) {
+            for (UIBarButtonItem *button in group.barButtonItems) [self addBarButton:button to:items];
+        }
+    }
+    NSArray<UIBarButtonItem *> *right = item.rightBarButtonItems;
+    if (!right.count && item.rightBarButtonItem) right = @[item.rightBarButtonItem];
+    for (UIBarButtonItem *button in right) [self addBarButton:button to:items];
+    return items;
+}
 - (NSArray<UINavigationItem *> *)candidateNavigationItems {
     NSMutableArray<UINavigationItem *> *items = [NSMutableArray new];
     void (^add)(UINavigationItem *) = ^(UINavigationItem *item) {
@@ -1127,8 +1248,7 @@ static UIImage *NGIcon(NGEntry *entry) {
 }
 - (void)installNavButtonOnItem:(UINavigationItem *)item {
     if (!item) return;
-    NSMutableArray *items = [item.rightBarButtonItems mutableCopy] ?: [NSMutableArray new];
-    if (item.rightBarButtonItem && items.count == 0) [items addObject:item.rightBarButtonItem];
+    NSArray<UIBarButtonItem *> *items = [self existingRightItemsOnItem:item];
     NSMutableArray *cleaned = [NSMutableArray new];
     BOOL present = NO;
     for (UIBarButtonItem *existing in items) {
@@ -1145,6 +1265,26 @@ static UIImage *NGIcon(NGEntry *entry) {
         BOOL same = YES;
         for (NSUInteger i = 0; i < cleaned.count; i++) if (cleaned[i] != items[i]) { same = NO; break; }
         if (same) return;
+    }
+    if ([item respondsToSelector:@selector(trailingItemGroups)] && [item respondsToSelector:@selector(setTrailingItemGroups:)] && item.trailingItemGroups.count) {
+        NSMutableArray<UIBarButtonItemGroup *> *groups = [NSMutableArray new];
+        BOOL placed = NO;
+        for (UIBarButtonItemGroup *group in item.trailingItemGroups) {
+            NSMutableArray<UIBarButtonItem *> *buttons = [NSMutableArray new];
+            for (UIBarButtonItem *existing in group.barButtonItems) {
+                if ([self isOurMenuButton:existing]) {
+                    if (placed) continue;
+                    placed = YES;
+                    [buttons addObject:self.menuButton];
+                } else if (existing) {
+                    [buttons addObject:existing];
+                }
+            }
+            if (buttons.count) [groups addObject:[[UIBarButtonItemGroup alloc] initWithBarButtonItems:buttons representativeItem:nil]];
+        }
+        if (!placed) [groups addObject:[[UIBarButtonItemGroup alloc] initWithBarButtonItems:@[self.menuButton] representativeItem:nil]];
+        item.trailingItemGroups = groups;
+        return;
     }
     item.rightBarButtonItems = cleaned;
 }
@@ -1207,6 +1347,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     if (self.nativeMode) {
         self.view.hidden = YES;
+        [self setNativeSearchHidden:NO];
         if (!self.returnGesture) {
             self.returnGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showGrid)];
             self.returnGesture.numberOfTapsRequired = 2;
@@ -1235,6 +1376,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (self.returnGesture) { [scroll removeGestureRecognizer:self.returnGesture]; self.returnGesture = nil; }
     scroll.accessibilityElementsHidden = YES;
     self.view.hidden = NO;
+    [self setNativeSearchHidden:YES];
     [self syncGridInsetsResetOffset:YES];
     [self syncNativeSearch];
     [self requestReload];
@@ -1270,8 +1412,10 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
     [self cancelLaunchKeepingGrid:YES];
     [self.view endEditing:YES];
+    [self.searchBar resignFirstResponder];
     self.nativeMode = YES;
     self.view.hidden = YES;
+    [self setNativeSearchHidden:NO];
     [self restoreNativeScroll];
     if (self.nativeScroll) [self mountReplacing:self.nativeScroll];
     [self installNavButton];
@@ -1302,10 +1446,19 @@ static UIImage *NGIcon(NGEntry *entry) {
     UIViewController *presenter = self.host ?: self;
     [presenter presentViewController:nav animated:YES completion:nil];
 }
-- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView { return MAX((NSInteger)self.sections.count, 1); }
+- (NSInteger)appSectionCount { return MAX((NSInteger)self.sections.count, 1); }
+- (NSInteger)numberOfSectionsInCollectionView:(UICollectionView *)collectionView { return [self appSectionCount] + 1; }
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section {
-    if (section >= (NSInteger)self.sections.count) return 0;
-    return self.sections[section].count;
+    if (section <= 0) return 0;
+    NSInteger appSection = section - 1;
+    if (appSection >= (NSInteger)self.sections.count) return 0;
+    return self.sections[appSection].count;
+}
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout referenceSizeForHeaderInSection:(NSInteger)section {
+    CGFloat width = collectionView.bounds.size.width;
+    if (section == 0) return CGSizeMake(width, 52);
+    if ([NGPrefs() boolForKey:NGPrefGrouped] && section - 1 < (NSInteger)self.sectionTitles.count) return CGSizeMake(width, 34);
+    return CGSizeZero;
 }
 - (NSString *)captionForEntry:(NGEntry *)entry {
     NSString *name = entry.name;
@@ -1319,8 +1472,19 @@ static UIImage *NGIcon(NGEntry *entry) {
     return name;
 }
 - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView viewForSupplementaryElementOfKind:(NSString *)kind atIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        NGSearchHeader *header = [collectionView dequeueReusableSupplementaryViewOfKind:kind withReuseIdentifier:@"search" forIndexPath:indexPath];
+        if (self.searchBar.superview != header) {
+            [self.searchBar removeFromSuperview];
+            [header addSubview:self.searchBar];
+        }
+        self.searchBar.frame = CGRectInset(header.bounds, 0, 2);
+        if (![self.searchBar.text ?: @"" isEqualToString:self.query ?: @""]) self.searchBar.text = self.query ?: @"";
+        return header;
+    }
     NGHeader *header = [collectionView dequeueReusableSupplementaryViewOfKind:kind withReuseIdentifier:@"header" forIndexPath:indexPath];
-    header.title.text = indexPath.section < (NSInteger)self.sectionTitles.count ? self.sectionTitles[indexPath.section] : @"";
+    NSInteger appSection = indexPath.section - 1;
+    header.title.text = appSection < (NSInteger)self.sectionTitles.count ? self.sectionTitles[appSection] : @"";
     header.title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     return header;
 }
@@ -1694,6 +1858,7 @@ static IMP NGHook(Class cls, SEL selector, IMP replacement) {
 static void (*NGOriginalSetRightItems)(id,SEL,NSArray *,BOOL);
 static void (*NGOriginalSetRightItemsPlain)(id,SEL,NSArray *);
 static void (*NGOriginalSetRightItem)(id,SEL,UIBarButtonItem *,BOOL);
+static void (*NGOriginalSetTrailingGroups)(id,SEL,NSArray *);
 static void NGReinjectNavButton(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ NGReinjectNavButton(); });
@@ -1717,6 +1882,10 @@ static void NGSetRightItem(UINavigationItem *self, SEL cmd, UIBarButtonItem *ite
     NGOriginalSetRightItem(self, cmd, item, animated);
     NGReinjectNavButton();
 }
+static void NGSetTrailingGroups(UINavigationItem *self, SEL cmd, NSArray *groups) {
+    NGOriginalSetTrailingGroups(self, cmd, groups);
+    NGReinjectNavButton();
+}
 static void NGInstallNavHooks(void) {
     static BOOL hooked = NO;
     if (hooked) return;
@@ -1729,6 +1898,9 @@ static void NGInstallNavHooks(void) {
     }
     if (class_getInstanceMethod(cls, @selector(setRightBarButtonItem:animated:))) {
         NGOriginalSetRightItem = (void(*)(id,SEL,UIBarButtonItem *,BOOL))NGHook(cls, @selector(setRightBarButtonItem:animated:), (IMP)NGSetRightItem);
+    }
+    if (class_getInstanceMethod(cls, @selector(setTrailingItemGroups:))) {
+        NGOriginalSetTrailingGroups = (void(*)(id,SEL,NSArray *))NGHook(cls, @selector(setTrailingItemGroups:), (IMP)NGSetTrailingGroups);
     }
     hooked = YES;
 }
