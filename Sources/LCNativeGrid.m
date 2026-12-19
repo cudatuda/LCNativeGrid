@@ -22,6 +22,7 @@ static NSString *const NGNavItemID = @"LCNativeGrid.menu";
 static char NGGridKey, NGPendingKey;
 static NSString *const NGVersion = @"0.4.0";
 static NSInteger const NGNavItemTag = 0x4E47;
+@class NGGrid;
 static __weak NGGrid *NGCurrentGrid;
 static BOOL NGInstallingNav;
 
