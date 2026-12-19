@@ -3,11 +3,12 @@
 #import <objc/message.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <math.h>
 
 // Host-only, read-only launcher. Native LiveContainer owns actual launch/auth.
 static NSString *const NGColumns = @"LCNativeGrid.columns";
 static char NGGridKey, NGPendingKey;
-static NSString *const NGVersion = @"0.2.1";
+static NSString *const NGVersion = @"0.3.0";
 static id NGGet(id obj, NSString *name) {
     SEL s = NSSelectorFromString(name);
     return [obj respondsToSelector:s] ? ((id(*)(id,SEL))objc_msgSend)(obj,s) : nil;
@@ -54,6 +55,97 @@ static NSArray<NSURL *> *NGRoots(void) {
     if ([group isKindOfClass:NSURL.class]) [roots addObject:[group URLByAppendingPathComponent:@"LiveContainer/Applications"]];
     return roots;
 }
+
+ // Native banners are UIKit views hosted by SwiftUI. Match only a unique
+ // on-disk identity; cloning the same app/version/name requires the stock list.
+static NSString *NGNonempty(id value) {
+    return [value isKindOfClass:NSString.class] && [value length] ? value : nil;
+}
+static NSArray<NSString *> *NGNativeIdentity(NSURL *url) {
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"Info.plist"]];
+    NSDictionary *meta = [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"LCAppInfo.plist"]];
+    if (!info) return nil;
+    NSString *name = NGNonempty(info[@"CFBundleDisplayName"]) ?: NGNonempty(info[@"CFBundleName"]) ?: NGNonempty(info[@"CFBundleExecutable"]);
+    NSString *version = NGNonempty(info[@"CFBundleShortVersionString"]) ?: NGNonempty(info[@"CFBundleVersion"]) ?: @"Unknown";
+    NSString *bundle = NGFlag(meta[@"doUseLCBundleId"]) ? NGNonempty(meta[@"LCOrignalBundleIdentifier"]) :
+        (NGNonempty(info[@"LCBundleIdentifier"]) ?: NGNonempty(info[@"CFBundleIdentifier"]));
+    if (!name || !bundle) return nil;
+    return @[name,[NSString stringWithFormat:@"%@ - %@",version,bundle]];
+}
+static NSArray<NSString *> *NGUniqueNativeIdentity(NGEntry *entry) {
+    if (!NGVisibleInfo(entry.url)) return nil;
+    NSArray *identity = NGNativeIdentity(entry.url);
+    if (!identity) return nil;
+    NSString *wanted = entry.url.URLByResolvingSymlinksInPath.path;
+    NSMutableSet<NSString *> *seen = [NSMutableSet new];
+    NSUInteger matches = 0;
+    BOOL found = NO;
+    for (NSURL *root in NGRoots()) {
+        for (NSURL *url in [NSFileManager.defaultManager contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:NULL]) {
+            if (![url.pathExtension isEqualToString:@"app"]) continue;
+            NSString *path = url.URLByResolvingSymlinksInPath.path;
+            if ([seen containsObject:path]) continue;
+            [seen addObject:path];
+            NSArray *candidate = NGNativeIdentity(url);
+            if (!candidate || ![identity isEqualToArray:candidate]) continue;
+            matches++;
+            if ([path isEqualToString:wanted]) found = YES;
+            if (matches > 1) return nil;
+        }
+    }
+    return found && matches == 1 ? identity : nil;
+}
+// Match the exact name/version slots of LCAppBannerRootView's detail stack,
+// not arbitrary remark/container text that could coincidentally match another app.
+static BOOL NGNativeLabelsMatch(UIView *root, NSArray<NSString *> *identity) {
+    for (UIView *child in root.subviews) {
+        if (![child isKindOfClass:UIStackView.class]) continue;
+        UIStackView *details = (UIStackView *)child;
+        NSArray<UIView *> *rows = details.arrangedSubviews;
+        if (details.axis != UILayoutConstraintAxisVertical || rows.count < 2 ||
+            ![rows[0] isKindOfClass:UIStackView.class] || ![rows[1] isKindOfClass:UILabel.class]) continue;
+        UIStackView *header = (UIStackView *)rows[0];
+        UIView *first = header.arrangedSubviews.firstObject;
+        if (header.axis != UILayoutConstraintAxisHorizontal || ![first isKindOfClass:UILabel.class]) continue;
+        if ([((UILabel *)first).text isEqualToString:identity[0]] &&
+            [((UILabel *)rows[1]).text isEqualToString:identity[1]]) return YES;
+    }
+    return NO;
+}
+static UIControl *NGNativeRunControl(UIView *view, UIViewController *banner) {
+    if ([view isKindOfClass:UIControl.class]) {
+        UIControl *control = (UIControl *)view;
+        NSArray<NSString *> *actions = [control actionsForTarget:banner forControlEvent:UIControlEventTouchUpInside];
+        if ([actions containsObject:@"runButtonTapped"]) return control;
+    }
+    for (UIView *child in view.subviews) {
+        UIControl *control = NGNativeRunControl(child,banner);
+        if (control) return control;
+    }
+    return nil;
+}
+static Class NGBannerClass;
+static UIControl *NGFindNativeRun(UIViewController *host, UIScrollView *scroll, NSArray<NSString *> *identity, NSUInteger *count) {
+    if (!host || !scroll.window || !NGBannerClass) return nil;
+    NSMutableArray<UIViewController *> *queue = [NSMutableArray arrayWithObject:host];
+    UIControl *found = nil;
+    while (queue.count) {
+        UIViewController *vc = queue.lastObject;
+        [queue removeLastObject];
+        if (![vc isKindOfClass:NGBannerClass]) {
+            [queue addObjectsFromArray:vc.childViewControllers];
+            continue;
+        }
+        UIView *v = vc.viewIfLoaded;
+        if (!v.window || v.window != scroll.window || v.hidden || ![v isDescendantOfView:scroll]) continue;
+        if (!NGNativeLabelsMatch(v,identity)) continue;
+        (*count)++;
+        if (*count > 1) return nil;
+        found = NGNativeRunControl(v,vc);
+    }
+    return found;
+}
+
 static NSArray<NGEntry *> *NGRead(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray *roots = NGRoots();
@@ -159,6 +251,8 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic,weak) UIViewController *host;
 @property(nonatomic) BOOL nativeMode;
 @property(nonatomic) BOOL reloadPending;
+@property(nonatomic) BOOL launchPending;
+@property(nonatomic) NSUInteger launchGeneration;
 @property(nonatomic) CGFloat originalAlpha;
 @property(nonatomic) BOOL originalInteraction;
 @property(nonatomic) BOOL originalAccessibilityHidden;
@@ -230,6 +324,8 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self requestReload]; }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
+    self.launchPending = NO;
+    ++self.launchGeneration;
     // Return to the grid after leaving Apps (including native management).
     if (self.nativeMode) [self showGrid];
 }
@@ -321,6 +417,8 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self requestReload];
 }
 - (void)showNative {
+    self.launchPending = NO;
+    ++self.launchGeneration;
     [self.view endEditing:YES];
     self.nativeMode = YES;
     self.view.hidden = YES;
@@ -384,22 +482,76 @@ static UIImage *NGIcon(NGEntry *entry) {
     c.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name" value:entry.folder]];
     return c.URL;
 }
+
+- (void)nativeLaunchFallback:(NSString *)message {
+    self.launchPending = NO;
+    ++self.launchGeneration;
+    [self showNative];
+    UIViewController *host = self.host;
+    if (!host.viewIfLoaded.window || host.presentedViewController) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Use the native list" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [host presentViewController:a animated:YES completion:nil];
+}
+- (void)seekNativeRunForEntry:(NGEntry *)entry identity:(NSArray<NSString *> *)identity scroll:(UIScrollView *)scroll ticket:(NSUInteger)ticket step:(NSUInteger)step settledAtBottom:(BOOL)settled {
+    if (ticket != self.launchGeneration || !self.launchPending) return;
+    if (!NGHost() || self.nativeMode || !self.viewIfLoaded.window || !scroll.window ||
+        scroll != self.nativeScroll || self.host.navigationController.topViewController != self.host) {
+        self.launchPending = NO;
+        return;
+    }
+    // SwiftUI's LazyVStack realizes banners as its original scroll view moves.
+    // The grid remains visible; do not dispatch an external URL or create a model.
+    NSUInteger count = 0;
+    UIControl *control = NGFindNativeRun(self.host,scroll,identity,&count);
+    if (count == 1 && control) {
+        NSArray *verified = NGUniqueNativeIdentity(entry);
+        if (!control.enabled || !control.userInteractionEnabled || !verified ||
+            ![identity isEqualToArray:verified]) {
+            [self nativeLaunchFallback:@"The app is busy or its native identity has changed."];
+            return;
+        }
+        self.launchPending = NO;
+        NSLog(@"[LCNativeGrid %@] Dispatching genuine native Run control",NGVersion);
+        // Keep the native row in place until its weak-self Task has begun.
+        // This is the same target/action as a user tapping Run, including
+        // selected-container handling, authentication, signing and multitask.
+        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return;
+    }
+    if (step >= 80 || settled) {
+        [self nativeLaunchFallback:@"Could not locate a unique active Run button for this app. Choose it in the native list."];
+        return;
+    }
+    CGFloat top = -scroll.adjustedContentInset.top;
+    CGFloat bottom = MAX(top,scroll.contentSize.height-CGRectGetHeight(scroll.bounds)+scroll.adjustedContentInset.bottom);
+    CGFloat advance = MAX(80,CGRectGetHeight(scroll.bounds)*0.72);
+    CGFloat next = step == 0 ? top : MIN(bottom,scroll.contentOffset.y+advance);
+    BOOL atBottom = step > 0 && fabs(next-scroll.contentOffset.y) < 1;
+    if (!atBottom) [scroll setContentOffset:CGPointMake(scroll.contentOffset.x,next) animated:NO];
+    __weak NGGrid *weakSelf = self;
+    __weak UIScrollView *weakScroll = scroll;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((atBottom ? 0.26 : 0.12)*NSEC_PER_SEC)),dispatch_get_main_queue(), ^{
+        NGGrid *grid = weakSelf;
+        UIScrollView *sc = weakScroll;
+        if (!grid || !sc) return;
+        [grid seekNativeRunForEntry:entry identity:identity scroll:sc ticket:ticket step:step+1 settledAtBottom:atBottom];
+    });
+}
 - (void)launchEntry:(NGEntry *)entry {
-    if (!NGHost() || self.nativeMode || self.host.navigationController.topViewController != self.host) return;
+    if (!NGHost() || self.nativeMode || self.launchPending || self.host.navigationController.topViewController != self.host) return;
     BOOL valid = NO;
     for (NGEntry *fresh in NGRead()) if ([fresh.url.path isEqualToString:entry.url.path] && [fresh.folder isEqualToString:entry.folder]) { valid = YES; break; }
     if (!valid) { [self reloadApps]; return; }
-    NSURL *url = [self launchURL:entry];
-    if (!url) return;
+    NSArray<NSString *> *identity = NGUniqueNativeIdentity(entry);
+    if (!identity) {
+        [self nativeLaunchFallback:@"This app cannot be matched uniquely to a native banner (for example it has a duplicate)."];
+        return;
+    }
     [self.view endEditing:YES];
-    // The native hosting controller stays active and receives the deep link.
-    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
-        if (!success && self.view.window && !self.presentedViewController) {
-            UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Launch failed" message:@"Try the native list." preferredStyle:UIAlertControllerStyleAlert];
-            [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-            [self presentViewController:a animated:YES completion:nil];
-        }
-    }];
+    self.launchPending = YES;
+    NSUInteger ticket = ++self.launchGeneration;
+    [self seekNativeRunForEntry:entry identity:identity scroll:self.nativeScroll ticket:ticket step:0 settledAtBottom:NO];
 }
 - (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)path {
     [cv deselectItemAtIndexPath:path animated:NO];
@@ -486,148 +638,7 @@ static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     return original;
 }
 
-// LCSwitcher compatibility: repair only the display state, never its launch or
-// termination routing. The native registry is authoritative for live containers.
-static Class NGClass(NSString *name) {
-    return NSClassFromString(name) ?: NSClassFromString([@"LiveContainer." stringByAppendingString:name]) ?:
-        NSClassFromString([@"LiveContainerSwiftUI." stringByAppendingString:name]);
-}
-static NSString *NGString(id obj) {
-    return [obj isKindOfClass:NSString.class] && [obj length] ? obj : nil;
-}
-static BOOL NGIsUsing(Class manager, NSString *uuid) {
-    SEL sel = NSSelectorFromString(@"isUsingWithContainer:");
-    return uuid.length && [manager respondsToSelector:sel] &&
-        ((BOOL(*)(id,SEL,id))objc_msgSend)(manager,sel,uuid);
-}
-static NSArray<NSString *> *NGSwitcherContainers(id app) {
-    NSMutableOrderedSet<NSString *> *uuids = [NSMutableOrderedSet new];
-    NSString *uuid = NGString(NGGet(app,@"dataUUID"));
-    if (uuid) [uuids addObject:uuid];
-    NSString *path = NGString(NGGet(app,@"appPath"));
-    if (path.length) {
-        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
-        id containers = meta[@"LCContainers"];
-        if ([containers isKindOfClass:NSArray.class]) {
-            for (id container in containers) {
-                if (![container isKindOfClass:NSDictionary.class]) continue;
-                NSString *folder = NGString(container[@"folderName"]);
-                if (folder) [uuids addObject:folder];
-            }
-        }
-    }
-    return uuids.array;
-}
-// Search the existing visible native view hierarchy in z-order. Do not call
-// MultitaskDockManager.shared: constructing it can create a dock/window.
-static NSString *NGFrontUUID(UIView *view, Class decorated, Class manager) {
-    if (!view.window || view.hidden || view.alpha < 0.1) return nil;
-    UIResponder *responder = view.nextResponder;
-    if (decorated && [responder isKindOfClass:decorated]) {
-        NSString *uuid = NGString(NGGet(responder,@"dataUUID"));
-        if (NGIsUsing(manager,uuid)) return uuid;
-    }
-    for (UIView *child in [view.subviews reverseObjectEnumerator]) {
-        NSString *uuid = NGFrontUUID(child,decorated,manager);
-        if (uuid) return uuid;
-    }
-    return nil;
-}
-static NSString *NGSwitcherForeground(Class manager) {
-    Class decorated = NGClass(@"DecoratedAppSceneViewController");
-    if (!decorated) return nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *win in [((UIWindowScene *)scene).windows reverseObjectEnumerator]) {
-            if (win.hidden || win.alpha < 0.1) continue;
-            NSString *uuid = NGFrontUUID(win,decorated,manager);
-            if (uuid) return uuid;
-        }
-    }
-    return nil;
-}
-static char NGSwitcherStatusKey;
-static void (*NGOriginalSwitcherReload)(id,SEL,NSArray *,NSString *,NSString *,NSSet *);
-static UIView *(*NGOriginalSwitcherRow)(id,SEL,id,BOOL,BOOL,BOOL);
-static UIView *(*NGOriginalSwitcherTile)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL);
-static NSInteger NGSwitcherStatus(id drawer, id app) {
-    NSString *folder = NGString(NGGet(app,@"folderName"));
-    NSDictionary *statuses = objc_getAssociatedObject(drawer,&NGSwitcherStatusKey);
-    return folder ? [statuses[folder] integerValue] : 0;
-}
-static UIView *NGSwitcherRow(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned) {
-    NSInteger status = NGSwitcherStatus(self,app);
-    return NGOriginalSwitcherRow(self,cmd,app,foreground || status == 2,running || status > 0,pinned);
-}
-static UIView *NGSwitcherTile(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned,NSUInteger columns,BOOL showName) {
-    NSInteger status = NGSwitcherStatus(self,app);
-    return NGOriginalSwitcherTile(self,cmd,app,foreground || status == 2,running || status > 0,pinned,columns,showName);
-}
-static void NGSwitcherReload(id self,SEL cmd,NSArray *apps,NSString *folder,NSString *foreground,NSSet *running) {
-    Class manager = NGClass(@"MultitaskManager");
-    SEL activeSel = NSSelectorFromString(@"isMultitasking");
-    if (!NSThread.isMainThread || ![manager respondsToSelector:activeSel] ||
-        !((BOOL(*)(id,SEL))objc_msgSend)(manager,activeSel) ||
-        ![manager respondsToSelector:NSSelectorFromString(@"isUsingWithContainer:")] ||
-        ![apps isKindOfClass:NSArray.class]) {
-        NGOriginalSwitcherReload(self,cmd,apps,folder,foreground,running);
-        return;
-    }
-    NSMutableDictionary *statuses = [NSMutableDictionary new];
-    NSMutableSet *displayRunning = [running isKindOfClass:NSSet.class] ? [running mutableCopy] : [NSMutableSet new];
-    NSString *actualForeground = NGIsUsing(manager,foreground) ? foreground : NGSwitcherForeground(manager);
-    NSString *displayForeground = foreground;
-    NSString *displayFolder = folder;
-    // The drawer uses the default LCDataUUID, while a running window can use a
-    // different LCContainers folder. Translate only for display and sorting.
-    for (id app in apps) {
-        NSString *appFolder = NGString(NGGet(app,@"folderName"));
-        if (!appFolder) continue;
-        NSString *displayUUID = NGString(NGGet(app,@"dataUUID"));
-        BOOL isRunning = NO, isForeground = NO;
-        for (NSString *uuid in NGSwitcherContainers(app)) {
-            if (!NGIsUsing(manager,uuid)) continue;
-            isRunning = YES;
-            if ([uuid isEqualToString:actualForeground]) isForeground = YES;
-        }
-        if (!isRunning) continue;
-        statuses[appFolder] = @(isForeground ? 2 : 1);
-        if (displayUUID) [displayRunning addObject:displayUUID];
-        if (isForeground) {
-            if (displayUUID) displayForeground = displayUUID;
-            displayFolder = appFolder;
-        }
-    }
-    // Render hooks also cover older drawer builds that use runningFolder only,
-    // or entries without a default UUID. Keep the scope of the snapshot local.
-    id previous = objc_getAssociatedObject(self,&NGSwitcherStatusKey);
-    objc_setAssociatedObject(self,&NGSwitcherStatusKey,statuses,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    @try {
-        NGOriginalSwitcherReload(self,cmd,apps,displayFolder,displayForeground,displayRunning);
-    } @finally {
-        objc_setAssociatedObject(self,&NGSwitcherStatusKey,previous,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-static BOOL NGHasMethod(Class cls, SEL selector, unsigned int argc) {
-    Method method = class_getInstanceMethod(cls,selector);
-    return method && method_getNumberOfArguments(method) == argc;
-}
-static void NGInstallSwitcherCompatibility(void) {
-    if (NGOriginalSwitcherReload || !NGHost()) return;
-    Class cls = NSClassFromString(@"LCSwitcherDrawerView");
-    if (!cls) return;
-    SEL reload = NSSelectorFromString(@"reloadWithApps:runningFolder:foregroundUUID:runningUUIDs:");
-    SEL row = NSSelectorFromString(@"createGlassListRowWithApp:isForeground:isRunning:isPinned:");
-    SEL tile = NSSelectorFromString(@"createAppTileWithApp:isForeground:isRunning:isPinned:columns:showName:");
-    if (!NGHasMethod(cls,reload,6)) return;
-    if (NGHasMethod(cls,row,6)) NGOriginalSwitcherRow = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL))NGHook(cls,row,(IMP)NGSwitcherRow);
-    if (NGHasMethod(cls,tile,8)) NGOriginalSwitcherTile = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL))NGHook(cls,tile,(IMP)NGSwitcherTile);
-    NGOriginalSwitcherReload = (void(*)(id,SEL,NSArray *,NSString *,NSString *,NSSet *))NGHook(cls,reload,(IMP)NGSwitcherReload);
-    if (NGOriginalSwitcherReload) NSLog(@"[LCNativeGrid %@] LCSwitcher display compatibility installed",NGVersion);
-}
-
 static void NGInstall(void) {
-    NGInstallSwitcherCompatibility();
     static BOOL installed = NO;
     if (installed || !NGHost()) return;
     Class cls = NSClassFromString(@"LiveContainerSwiftUI.LCAppBannerViewController");
@@ -635,6 +646,7 @@ static void NGInstall(void) {
     if (!cls) cls = NSClassFromString(@"LCAppBannerViewController");
     if (!cls || ![cls isSubclassOfClass:UIViewController.class]) return;
     if (!class_getInstanceMethod(cls,@selector(viewDidAppear:)) || !class_getInstanceMethod(cls,@selector(viewDidLayoutSubviews))) return;
+    NGBannerClass = cls;
     NGOriginalAppear = (void(*)(id,SEL,BOOL))NGHook(cls,@selector(viewDidAppear:),(IMP)NGAppear);
     NGOriginalLayout = (void(*)(id,SEL))NGHook(cls,@selector(viewDidLayoutSubviews),(IMP)NGLayout);
     installed = YES;
