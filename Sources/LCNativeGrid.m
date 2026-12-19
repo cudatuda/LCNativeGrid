@@ -7,7 +7,7 @@
 // Host-only, read-only launcher. Native LiveContainer owns actual launch/auth.
 static NSString *const NGColumns = @"LCNativeGrid.columns";
 static char NGGridKey, NGPendingKey;
-static NSString *const NGVersion = @"0.2.0";
+static NSString *const NGVersion = @"0.2.1";
 static id NGGet(id obj, NSString *name) {
     SEL s = NSSelectorFromString(name);
     return [obj respondsToSelector:s] ? ((id(*)(id,SEL))objc_msgSend)(obj,s) : nil;
@@ -314,8 +314,8 @@ static UIImage *NGIcon(NGEntry *entry) {
         ]];
     }
     if (self.returnGesture) { [scroll removeGestureRecognizer:self.returnGesture]; self.returnGesture = nil; }
-    scroll.alpha = 0;
-    scroll.userInteractionEnabled = NO;
+    // The opaque sibling covers the list without changing its visibility or
+    // interaction state. Native lifecycle/scene discovery remains intact.
     scroll.accessibilityElementsHidden = YES;
     self.view.hidden = NO;
     [self requestReload];
@@ -444,7 +444,7 @@ static void NGAttach(UIViewController *banner) {
     if (!scroll || !scroll.superview || ![scroll isDescendantOfView:host.view] || CGRectGetHeight(scroll.bounds) < 120) return;
     NGGrid *current = objc_getAssociatedObject(host,&NGGridKey);
     if (current && current.nativeScroll == scroll &&
-        (current.nativeMode || (current.view.superview == scroll.superview && scroll.alpha == 0))) return;
+        (current.nativeMode || (current.view.superview == scroll.superview && !current.view.hidden))) return;
     if (objc_getAssociatedObject(host,&NGPendingKey)) return;
     objc_setAssociatedObject(host,&NGPendingKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIViewController *weakHost = host;
@@ -485,7 +485,149 @@ static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     if (!class_addMethod(cls,selector,replacement,method_getTypeEncoding(method))) original = method_setImplementation(method,replacement);
     return original;
 }
+
+// LCSwitcher compatibility: repair only the display state, never its launch or
+// termination routing. The native registry is authoritative for live containers.
+static Class NGClass(NSString *name) {
+    return NSClassFromString(name) ?: NSClassFromString([@"LiveContainer." stringByAppendingString:name]) ?:
+        NSClassFromString([@"LiveContainerSwiftUI." stringByAppendingString:name]);
+}
+static NSString *NGString(id obj) {
+    return [obj isKindOfClass:NSString.class] && [obj length] ? obj : nil;
+}
+static BOOL NGIsUsing(Class manager, NSString *uuid) {
+    SEL sel = NSSelectorFromString(@"isUsingWithContainer:");
+    return uuid.length && [manager respondsToSelector:sel] &&
+        ((BOOL(*)(id,SEL,id))objc_msgSend)(manager,sel,uuid);
+}
+static NSArray<NSString *> *NGSwitcherContainers(id app) {
+    NSMutableOrderedSet<NSString *> *uuids = [NSMutableOrderedSet new];
+    NSString *uuid = NGString(NGGet(app,@"dataUUID"));
+    if (uuid) [uuids addObject:uuid];
+    NSString *path = NGString(NGGet(app,@"appPath"));
+    if (path.length) {
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+        id containers = meta[@"LCContainers"];
+        if ([containers isKindOfClass:NSArray.class]) {
+            for (id container in containers) {
+                if (![container isKindOfClass:NSDictionary.class]) continue;
+                NSString *folder = NGString(container[@"folderName"]);
+                if (folder) [uuids addObject:folder];
+            }
+        }
+    }
+    return uuids.array;
+}
+// Search the existing visible native view hierarchy in z-order. Do not call
+// MultitaskDockManager.shared: constructing it can create a dock/window.
+static NSString *NGFrontUUID(UIView *view, Class decorated, Class manager) {
+    if (!view.window || view.hidden || view.alpha < 0.1) return nil;
+    UIResponder *responder = view.nextResponder;
+    if (decorated && [responder isKindOfClass:decorated]) {
+        NSString *uuid = NGString(NGGet(responder,@"dataUUID"));
+        if (NGIsUsing(manager,uuid)) return uuid;
+    }
+    for (UIView *child in [view.subviews reverseObjectEnumerator]) {
+        NSString *uuid = NGFrontUUID(child,decorated,manager);
+        if (uuid) return uuid;
+    }
+    return nil;
+}
+static NSString *NGSwitcherForeground(Class manager) {
+    Class decorated = NGClass(@"DecoratedAppSceneViewController");
+    if (!decorated) return nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *win in [((UIWindowScene *)scene).windows reverseObjectEnumerator]) {
+            if (win.hidden || win.alpha < 0.1) continue;
+            NSString *uuid = NGFrontUUID(win,decorated,manager);
+            if (uuid) return uuid;
+        }
+    }
+    return nil;
+}
+static char NGSwitcherStatusKey;
+static void (*NGOriginalSwitcherReload)(id,SEL,NSArray *,NSString *,NSString *,NSSet *);
+static UIView *(*NGOriginalSwitcherRow)(id,SEL,id,BOOL,BOOL,BOOL);
+static UIView *(*NGOriginalSwitcherTile)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL);
+static NSInteger NGSwitcherStatus(id drawer, id app) {
+    NSString *folder = NGString(NGGet(app,@"folderName"));
+    NSDictionary *statuses = objc_getAssociatedObject(drawer,&NGSwitcherStatusKey);
+    return folder ? [statuses[folder] integerValue] : 0;
+}
+static UIView *NGSwitcherRow(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned) {
+    NSInteger status = NGSwitcherStatus(self,app);
+    return NGOriginalSwitcherRow(self,cmd,app,foreground || status == 2,running || status > 0,pinned);
+}
+static UIView *NGSwitcherTile(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned,NSUInteger columns,BOOL showName) {
+    NSInteger status = NGSwitcherStatus(self,app);
+    return NGOriginalSwitcherTile(self,cmd,app,foreground || status == 2,running || status > 0,pinned,columns,showName);
+}
+static void NGSwitcherReload(id self,SEL cmd,NSArray *apps,NSString *folder,NSString *foreground,NSSet *running) {
+    Class manager = NGClass(@"MultitaskManager");
+    SEL activeSel = NSSelectorFromString(@"isMultitasking");
+    if (!NSThread.isMainThread || ![manager respondsToSelector:activeSel] ||
+        !((BOOL(*)(id,SEL))objc_msgSend)(manager,activeSel) ||
+        ![manager respondsToSelector:NSSelectorFromString(@"isUsingWithContainer:")] ||
+        ![apps isKindOfClass:NSArray.class]) {
+        NGOriginalSwitcherReload(self,cmd,apps,folder,foreground,running);
+        return;
+    }
+    NSMutableDictionary *statuses = [NSMutableDictionary new];
+    NSMutableSet *displayRunning = [running isKindOfClass:NSSet.class] ? [running mutableCopy] : [NSMutableSet new];
+    NSString *actualForeground = NGIsUsing(manager,foreground) ? foreground : NGSwitcherForeground(manager);
+    NSString *displayForeground = foreground;
+    NSString *displayFolder = folder;
+    // The drawer uses the default LCDataUUID, while a running window can use a
+    // different LCContainers folder. Translate only for display and sorting.
+    for (id app in apps) {
+        NSString *appFolder = NGString(NGGet(app,@"folderName"));
+        if (!appFolder) continue;
+        NSString *displayUUID = NGString(NGGet(app,@"dataUUID"));
+        BOOL isRunning = NO, isForeground = NO;
+        for (NSString *uuid in NGSwitcherContainers(app)) {
+            if (!NGIsUsing(manager,uuid)) continue;
+            isRunning = YES;
+            if ([uuid isEqualToString:actualForeground]) isForeground = YES;
+        }
+        if (!isRunning) continue;
+        statuses[appFolder] = @(isForeground ? 2 : 1);
+        if (displayUUID) [displayRunning addObject:displayUUID];
+        if (isForeground) {
+            if (displayUUID) displayForeground = displayUUID;
+            displayFolder = appFolder;
+        }
+    }
+    // Render hooks also cover older drawer builds that use runningFolder only,
+    // or entries without a default UUID. Keep the scope of the snapshot local.
+    id previous = objc_getAssociatedObject(self,&NGSwitcherStatusKey);
+    objc_setAssociatedObject(self,&NGSwitcherStatusKey,statuses,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try {
+        NGOriginalSwitcherReload(self,cmd,apps,displayFolder,displayForeground,displayRunning);
+    } @finally {
+        objc_setAssociatedObject(self,&NGSwitcherStatusKey,previous,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static BOOL NGHasMethod(Class cls, SEL selector, unsigned int argc) {
+    Method method = class_getInstanceMethod(cls,selector);
+    return method && method_getNumberOfArguments(method) == argc;
+}
+static void NGInstallSwitcherCompatibility(void) {
+    if (NGOriginalSwitcherReload || !NGHost()) return;
+    Class cls = NSClassFromString(@"LCSwitcherDrawerView");
+    if (!cls) return;
+    SEL reload = NSSelectorFromString(@"reloadWithApps:runningFolder:foregroundUUID:runningUUIDs:");
+    SEL row = NSSelectorFromString(@"createGlassListRowWithApp:isForeground:isRunning:isPinned:");
+    SEL tile = NSSelectorFromString(@"createAppTileWithApp:isForeground:isRunning:isPinned:columns:showName:");
+    if (!NGHasMethod(cls,reload,6)) return;
+    if (NGHasMethod(cls,row,6)) NGOriginalSwitcherRow = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL))NGHook(cls,row,(IMP)NGSwitcherRow);
+    if (NGHasMethod(cls,tile,8)) NGOriginalSwitcherTile = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL))NGHook(cls,tile,(IMP)NGSwitcherTile);
+    NGOriginalSwitcherReload = (void(*)(id,SEL,NSArray *,NSString *,NSString *,NSSet *))NGHook(cls,reload,(IMP)NGSwitcherReload);
+    if (NGOriginalSwitcherReload) NSLog(@"[LCNativeGrid %@] LCSwitcher display compatibility installed",NGVersion);
+}
+
 static void NGInstall(void) {
+    NGInstallSwitcherCompatibility();
     static BOOL installed = NO;
     if (installed || !NGHost()) return;
     Class cls = NSClassFromString(@"LiveContainerSwiftUI.LCAppBannerViewController");
