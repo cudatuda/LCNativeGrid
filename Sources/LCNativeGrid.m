@@ -263,9 +263,8 @@ static NSString *NGEffectiveSort(void) {
     return mode;
 }
 
-static NSArray<NGEntry *> *NGReadEntries(void) {
+static NSArray<NGEntry *> *NGReadEntriesFromRoots(NSArray<NSURL *> *roots) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSArray *roots = NGRoots();
     NSMutableSet *paths = [NSMutableSet new];
     NSMutableArray *entries = [NSMutableArray new];
     NSUInteger rootIndex = 0;
@@ -290,13 +289,15 @@ static NSArray<NGEntry *> *NGReadEntries(void) {
             entry.bundleId = NGResolvedBundleId(info, meta);
             entry.containers = NGReadContainers(meta);
             entry.containerFolder = NGNonempty(meta[@"LCDataUUID"]) ?: entry.containers.firstObject.folderName;
-            entry.running = NGContainerRunning(entry.containerFolder);
             if ([meta[@"lastLaunched"] isKindOfClass:NSDate.class]) entry.lastLaunched = meta[@"lastLaunched"];
             if ([meta[@"installationDate"] isKindOfClass:NSDate.class]) entry.installationDate = meta[@"installationDate"];
             [entries addObject:entry];
         }
     }
     return entries;
+}
+static void NGAnnotateRunning(NSArray<NGEntry *> *entries) {
+    for (NGEntry *entry in entries) entry.running = NGContainerRunning(entry.containerFolder);
 }
 
 static NSArray<NGEntry *> *NGSortEntries(NSArray<NGEntry *> *entries) {
@@ -329,29 +330,39 @@ static NSArray<NGEntry *> *NGSortEntries(NSArray<NGEntry *> *entries) {
     return sorted;
 }
 
-static NSArray<NGEntry *> *NGRead(void) {
-    return NGSortEntries(NGReadEntries());
+static BOOL NGDarkIcon(void) {
+    return [NGAppGroupDefaults() boolForKey:@"darkModeIcon"];
 }
-
 static NSString *NGIconCacheKey(NGEntry *entry) {
-    BOOL dark = [NGAppGroupDefaults() boolForKey:@"darkModeIcon"];
-    return [NSString stringWithFormat:@"%@|%d", entry.url.path, dark];
+    return [NSString stringWithFormat:@"%@|%d", entry.url.path, NGDarkIcon()];
+}
+static UIImage *NGImageFromDisk(NSURL *url) {
+    if (!url) return nil;
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:NULL];
+    if (!data.length) return nil;
+    return [UIImage imageWithData:data];
+}
+static UIImage *NGIconFromDisk(NGEntry *entry, BOOL dark) {
+    NSString *cachedName = dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png";
+    UIImage *cached = NGImageFromDisk([entry.url URLByAppendingPathComponent:cachedName]);
+    if (cached) return cached;
+    for (NSString *name in @[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png"]) {
+        UIImage *im = NGImageFromDisk([entry.url URLByAppendingPathComponent:name]);
+        if (im) return im;
+    }
+    return nil;
 }
 static UIImage *NGIcon(NGEntry *entry) {
-    BOOL dark = [NGAppGroupDefaults() boolForKey:@"darkModeIcon"];
-    NSString *cachedName = dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png";
-    UIImage *cached = [UIImage imageWithContentsOfFile:[entry.url URLByAppendingPathComponent:cachedName].path];
-    if (cached) return cached;
+    if (![NSThread isMainThread]) return nil;
+    BOOL dark = NGDarkIcon();
+    UIImage *disk = NGIconFromDisk(entry, dark);
+    if (disk) return disk;
     SEL s = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
     if ([UIImage.class respondsToSelector:s]) {
         @try {
             UIImage *image = ((id(*)(id,SEL,id,NSInteger,BOOL))objc_msgSend)(UIImage.class,s,entry.url,dark ? 1 : 0,YES);
             if (image) return image;
         } @catch (NSException *exception) { (void)exception; }
-    }
-    for (NSString *name in @[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png"]) {
-        UIImage *im = [UIImage imageWithContentsOfFile:[entry.url URLByAppendingPathComponent:name].path];
-        if (im) return im;
     }
     return [UIImage systemImageNamed:@"app.fill"];
 }
@@ -507,14 +518,31 @@ static UIImage *NGIcon(NGEntry *entry) {
 @implementation NGSettingsController
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
+    if (![NSThread isMainThread]) {
+        __weak NGSettingsController *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf viewDidLoad]; });
+        return;
+    }
     [super viewDidLoad];
     self.title = @"Grid Settings";
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Reset" style:UIBarButtonItemStylePlain target:self action:@selector(resetDefaults)];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
     self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
 }
-- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)done {
+    if (![NSThread isMainThread]) {
+        __weak NGSettingsController *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf done]; });
+        return;
+    }
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
 - (void)resetDefaults {
+    if (![NSThread isMainThread]) {
+        __weak NGSettingsController *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf resetDefaults]; });
+        return;
+    }
     NGResetDefaults();
     [self.tableView reloadData];
     [self.grid applySettings];
@@ -577,6 +605,12 @@ static UIImage *NGIcon(NGEntry *entry) {
     return [self toggleCell:@"Haptic Feedback" key:NGPrefHaptics];
 }
 - (void)toggleChanged:(UISwitch *)toggle {
+    if (![NSThread isMainThread]) {
+        __weak NGSettingsController *weakSelf = self;
+        UISwitch *retained = toggle;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf toggleChanged:retained]; });
+        return;
+    }
     [NGPrefs() setBool:toggle.on forKey:toggle.accessibilityIdentifier];
     [self.grid applySettings];
 }
@@ -640,6 +674,11 @@ static UIImage *NGIcon(NGEntry *entry) {
 
 @implementation NGGrid
 - (void)viewDidLoad {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf viewDidLoad]; });
+        return;
+    }
     [super viewDidLoad];
     NGRegisterDefaults();
     self.title = @"Apps";
@@ -692,6 +731,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     for (dispatch_source_t source in self.watchers) dispatch_source_cancel(source);
 }
 - (void)attachWatchers {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf attachWatchers]; });
+        return;
+    }
     for (NSURL *root in NGRoots()) {
         NSString *path = root.path;
         if (!path.length || [self.watchedPaths containsObject:path]) continue;
@@ -702,11 +746,18 @@ static UIImage *NGIcon(NGEntry *entry) {
         [self.watchedPaths addObject:path];
         __weak NGGrid *weakSelf = self;
         dispatch_source_set_event_handler(source, ^{
-            NGGrid *grid = weakSelf;
-            if (!grid) return;
-            [grid.watchedPaths removeObject:path];
-            [grid requestReload];
-            [grid attachWatchers];
+            void (^handle)(void) = ^{
+                NGGrid *grid = weakSelf;
+                if (!grid) return;
+                [grid.watchedPaths removeObject:path];
+                [grid requestReload];
+                [grid attachWatchers];
+            };
+            if (![NSThread isMainThread]) {
+                dispatch_async(dispatch_get_main_queue(), handle);
+                return;
+            }
+            handle();
         });
         dispatch_source_set_cancel_handler(source, ^{ close(fd); });
         [self.watchers addObject:source];
@@ -772,6 +823,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.appliedTopInset = inset.top;
 }
 - (void)viewDidLayoutSubviews {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.view setNeedsLayout]; });
+        return;
+    }
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; UIEdgeInsets safe = self.view.safeAreaInsets;
     CGRect next = CGRectMake(safe.left+8, 0, MAX(0, b.size.width-safe.left-safe.right-16), MAX(0, b.size.height));
@@ -788,6 +844,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self installNavButton];
 }
 - (void)viewWillAppear:(BOOL)animated {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf viewWillAppear:animated]; });
+        return;
+    }
     [super viewWillAppear:animated];
     [self attachWatchers];
     [self installNavButton];
@@ -795,6 +856,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self syncNativeSearch];
 }
 - (void)viewDidDisappear:(BOOL)animated {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf viewDidDisappear:animated]; });
+        return;
+    }
     [super viewDidDisappear:animated];
     [self cancelLaunchKeepingGrid:YES];
     UINavigationController *nav = self.host.navigationController;
@@ -803,6 +869,12 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (self.nativeMode) [self showGrid];
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        UITraitCollection *previous = previousTraitCollection;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf traitCollectionDidChange:previous]; });
+        return;
+    }
     [super traitCollectionDidChange:previousTraitCollection];
     if (previousTraitCollection && [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
         [self.icons removeAllObjects];
@@ -810,13 +882,35 @@ static UIImage *NGIcon(NGEntry *entry) {
         [self requestReload];
     }
 }
-- (void)reloadNotification:(NSNotification *)note { [self attachWatchers]; [self installNavButton]; [self requestReload]; }
+- (void)reloadNotification:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        NSNotification *retained = note;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reloadNotification:retained]; });
+        return;
+    }
+    [self attachWatchers];
+    [self installNavButton];
+    [self requestReload];
+}
 - (void)contentSizeChanged:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        NSNotification *retained = note;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf contentSizeChanged:retained]; });
+        return;
+    }
     self.empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     [self.grid.collectionViewLayout invalidateLayout];
     [self.grid reloadData];
 }
 - (void)keyboardChanged:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        NSNotification *retained = note;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf keyboardChanged:retained]; });
+        return;
+    }
     CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect local = [self.view convertRect:end fromView:nil];
     CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(local));
@@ -825,6 +919,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self.view setNeedsLayout];
 }
 - (void)pulledRefresh {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf pulledRefresh]; });
+        return;
+    }
     self.displaySignature = nil;
     [self.icons removeAllObjects];
     [self reloadApps];
@@ -861,15 +960,23 @@ static UIImage *NGIcon(NGEntry *entry) {
     return signature;
 }
 - (void)reloadApps {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reloadApps]; });
+        return;
+    }
     NSUInteger ticket = ++self.reloadGeneration;
+    NSArray<NSURL *> *roots = NGRoots();
     __weak NGGrid *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NGEntry *> *fresh = NGRead();
+        NSArray<NGEntry *> *fresh = NGReadEntriesFromRoots(roots);
         dispatch_async(dispatch_get_main_queue(), ^{
             NGGrid *grid = weakSelf;
             if (!grid || ticket != grid.reloadGeneration) return;
-            NSArray *signature = [grid signatureForEntries:fresh];
-            grid.all = fresh;
+            NGAnnotateRunning(fresh);
+            NSArray<NGEntry *> *sorted = NGSortEntries(fresh);
+            NSArray *signature = [grid signatureForEntries:sorted];
+            grid.all = sorted;
             [grid.refresh endRefreshing];
             if ([grid.displaySignature isEqualToArray:signature]) return;
             grid.displaySignature = signature;
@@ -891,6 +998,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     return nil;
 }
 - (void)syncNativeSearch {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncNativeSearch]; });
+        return;
+    }
     UITextField *field = [self nativeSearchField];
     NSString *text = field.text ?: @"";
     if (![self.query isEqualToString:text]) {
@@ -899,6 +1011,12 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
 }
 - (void)nativeSearchChanged:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        NSNotification *retained = note;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf nativeSearchChanged:retained]; });
+        return;
+    }
     UITextField *field = note.object;
     if (![field isKindOfClass:UITextField.class]) return;
     UINavigationController *nav = self.host.navigationController;
@@ -908,6 +1026,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self applyFilter];
 }
 - (void)applyFilter {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf applyFilter]; });
+        return;
+    }
     NSString *text = self.query ?: @"";
     NSMutableArray *filtered = [NSMutableArray new];
     for (NGEntry *e in self.all) {
@@ -943,6 +1066,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     return items[path.item];
 }
 - (void)applySettings {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf applySettings]; });
+        return;
+    }
     self.displaySignature = nil;
     [self.grid.collectionViewLayout invalidateLayout];
     if (self.all) {
@@ -1021,6 +1149,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     item.rightBarButtonItems = cleaned;
 }
 - (void)installNavButton {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf installNavButton]; });
+        return;
+    }
     if (NGInstallingNav) return;
     NGCurrentGrid = self;
     if (!self.menuButton) {
@@ -1056,6 +1189,12 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.savedNativeOffsetValid = NO;
 }
 - (void)mountReplacing:(UIScrollView *)scroll {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        UIScrollView *retained = scroll;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf mountReplacing:retained]; });
+        return;
+    }
     if (!scroll || !scroll.superview || !self.host || self.host.navigationController.topViewController != self.host) return;
     [self installNavButton];
     if (self.nativeScroll != scroll) {
@@ -1112,6 +1251,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     self.view.userInteractionEnabled = YES;
 }
 - (void)cancelLaunchKeepingGrid:(BOOL)restoreOffset {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf cancelLaunchKeepingGrid:restoreOffset]; });
+        return;
+    }
     self.launchPending = NO;
     self.settingsSeek = NO;
     ++self.launchGeneration;
@@ -1119,6 +1263,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     if (restoreOffset) [self restoreNativeOffset];
 }
 - (void)showNative {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf showNative]; });
+        return;
+    }
     [self cancelLaunchKeepingGrid:YES];
     [self.view endEditing:YES];
     self.nativeMode = YES;
@@ -1128,6 +1277,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self installNavButton];
 }
 - (void)showGrid {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf showGrid]; });
+        return;
+    }
     if (!self.nativeMode) return;
     self.nativeMode = NO;
     self.displaySignature = nil;
@@ -1135,6 +1289,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self installNavButton];
 }
 - (void)showSettings {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf showSettings]; });
+        return;
+    }
     if (self.presentedViewController || self.host.presentedViewController) return;
     NGSettingsController *settings = [NGSettingsController new];
     settings.grid = self;
@@ -1189,11 +1348,13 @@ static UIImage *NGIcon(NGEntry *entry) {
     __weak NGGrid *weakSelf = self;
     __weak NGCell *weakCell = cell;
     NSString *wanted = entry.url.path;
+    BOOL dark = NGDarkIcon();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        UIImage *loaded = NGIcon(entry);
+        UIImage *disk = NGIconFromDisk(entry, dark);
         dispatch_async(dispatch_get_main_queue(), ^{
             NGGrid *grid = weakSelf;
             NGCell *strongCell = weakCell;
+            UIImage *loaded = disk ?: NGIcon(entry);
             if (loaded && grid) [grid.icons setObject:loaded forKey:key];
             if (strongCell && [strongCell.representedPath isEqualToString:wanted]) strongCell.icon.image = loaded ?: [UIImage systemImageNamed:@"app.fill"];
         });
@@ -1241,6 +1402,14 @@ static UIImage *NGIcon(NGEntry *entry) {
     }
 }
 - (void)seekNativeRunForEntry:(NGEntry *)entry identity:(NSArray<NSString *> *)identity scroll:(UIScrollView *)scroll ticket:(NSUInteger)ticket step:(NSUInteger)step settledAtBottom:(BOOL)settled {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        __weak UIScrollView *weakScroll = scroll;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf seekNativeRunForEntry:entry identity:identity scroll:weakScroll ticket:ticket step:step settledAtBottom:settled];
+        });
+        return;
+    }
     if (ticket != self.launchGeneration || !self.launchPending) return;
     if (!NGHost() || self.nativeMode || !self.viewIfLoaded.window || !scroll || !scroll.window ||
         scroll != self.nativeScroll || self.host.navigationController.topViewController != self.host) {
@@ -1320,6 +1489,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     });
 }
 - (void)beginSeekForEntry:(NGEntry *)entry settings:(BOOL)settings {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf beginSeekForEntry:entry settings:settings]; });
+        return;
+    }
     if (!NGHost() || self.nativeMode || self.launchPending || self.host.navigationController.topViewController != self.host) return;
     if (!self.nativeScroll) {
         [self nativeLaunchFallback:@"The native app list is not available yet."];
@@ -1349,6 +1523,11 @@ static UIImage *NGIcon(NGEntry *entry) {
     [self beginSeekForEntry:entry settings:YES];
 }
 - (void)selectContainer:(NGContainer *)container forEntry:(NGEntry *)entry {
+    if (![NSThread isMainThread]) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf selectContainer:container forEntry:entry]; });
+        return;
+    }
     if (!container.folderName.length) return;
     entry.containerFolder = container.folderName;
     NSURL *metaURL = [entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"];
@@ -1427,6 +1606,11 @@ static UIScrollView *NGFindScroll(UIView *banner, UIView *hostView) {
     return nil;
 }
 static void NGAttach(UIViewController *banner) {
+    if (![NSThread isMainThread]) {
+        UIViewController *retained = banner;
+        dispatch_async(dispatch_get_main_queue(), ^{ NGAttach(retained); });
+        return;
+    }
     if (!banner.viewIfLoaded.window || !NGHost()) return;
     UINavigationController *nav = banner.navigationController;
     UIViewController *host = nav.topViewController;
@@ -1476,12 +1660,30 @@ static void (*NGOriginalAppear)(id,SEL,BOOL);
 static void (*NGOriginalLayout)(id,SEL);
 static void NGAppear(UIViewController *self,SEL cmd,BOOL animated) {
     NGOriginalAppear(self,cmd,animated);
+    if (![NSThread isMainThread]) {
+        UIViewController *retained = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NGAttach(retained);
+            UIViewController *host = retained.navigationController.topViewController;
+            NGGrid *grid = host ? objc_getAssociatedObject(host,&NGGridKey) : nil;
+            if (grid) { [grid installNavButton]; [grid requestReload]; }
+        });
+        return;
+    }
     NGAttach(self);
     UIViewController *host = self.navigationController.topViewController;
     NGGrid *grid = host ? objc_getAssociatedObject(host,&NGGridKey) : nil;
     if (grid) { [grid installNavButton]; [grid requestReload]; }
 }
-static void NGLayout(id self,SEL cmd) { NGOriginalLayout(self,cmd); NGAttach(self); }
+static void NGLayout(id self,SEL cmd) {
+    NGOriginalLayout(self,cmd);
+    if (![NSThread isMainThread]) {
+        id retained = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ NGAttach(retained); });
+        return;
+    }
+    NGAttach(self);
+}
 static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     Method method = class_getInstanceMethod(cls,selector); if (!method) return NULL;
     IMP original = method_getImplementation(method);
@@ -1493,6 +1695,10 @@ static void (*NGOriginalSetRightItems)(id,SEL,NSArray *,BOOL);
 static void (*NGOriginalSetRightItemsPlain)(id,SEL,NSArray *);
 static void (*NGOriginalSetRightItem)(id,SEL,UIBarButtonItem *,BOOL);
 static void NGReinjectNavButton(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ NGReinjectNavButton(); });
+        return;
+    }
     if (NGInstallingNav) return;
     NGGrid *grid = NGCurrentGrid;
     if (!grid || !grid.host.viewIfLoaded.window) return;
@@ -1527,6 +1733,10 @@ static void NGInstallNavHooks(void) {
     hooked = YES;
 }
 static void NGInstall(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ NGInstall(); });
+        return;
+    }
     static BOOL installed = NO;
     if (installed || !NGHost()) return;
     NGInstallNavHooks();

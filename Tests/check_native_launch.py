@@ -22,4 +22,13 @@ assert "previewForHighlightingContextMenuWithConfiguration" in src, "Use native 
 assert "UIRefreshControl" in src, "Support pull-to-refresh"
 assert "adjustedContentInset" in src, "Mirror native scroll insets into the grid"
 assert "setRightBarButtonItems:animated:" in src, "Re-inject the Apps menu after SwiftUI nav updates"
+assert "imageWithData:data" in src, "Decode icon bytes with UIImage imageWithData:"
+assert "NGIconFromDisk" in src, "Read cached icon files off the main thread"
+assert "generateIconForBundleURL:style:hasBorder:" in src, "Keep LiveContainer icon generation"
+assert "if (![NSThread isMainThread]) return nil;" in src, "Refuse LiveContainer icon generation off the main thread"
+assert src.count("[NSThread isMainThread]") >= 20, "Hop UIKit and LiveContainer UI work back to the main thread"
+assert "NSUserDefaultsDidChangeNotification" in src, "Keep defaults-change reloads"
+assert "DISPATCH_SOURCE_TYPE_VNODE" in src, "Keep directory watchers"
+assert "NGReadEntriesFromRoots" in src, "Scan app folders without touching LiveContainer UI helpers"
+assert "NGAnnotateRunning" in src, "Resolve running containers on the main thread"
 print("Native launch source invariants passed")
