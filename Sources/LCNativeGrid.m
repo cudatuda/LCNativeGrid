@@ -7,7 +7,7 @@
 // Host-only, read-only launcher. Native LiveContainer owns actual launch/auth.
 static NSString *const NGColumns = @"LCNativeGrid.columns";
 static char NGGridKey, NGPendingKey;
-static NSString *const NGVersion = @"0.2.1";
+static NSString *const NGVersion = @"0.2.2-diagnostic";
 static id NGGet(id obj, NSString *name) {
     SEL s = NSSelectorFromString(name);
     return [obj respondsToSelector:s] ? ((id(*)(id,SEL))objc_msgSend)(obj,s) : nil;
@@ -21,6 +21,65 @@ static BOOL NGHost(void) {
     NSString *v = b.infoDictionary[@"CFBundleShortVersionString"];
     return [v isKindOfClass:NSString.class] && [v compare:@"3.8.0" options:NSNumericSearch] != NSOrderedAscending && NSClassFromString(@"LCUtils") != Nil;
 }
+
+static BOOL NGDiagSkipGrid;
+static BOOL NGDiagInitialized;
+static NSURL *NGDiagURL(NSString *file) {
+    NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    return [docs URLByAppendingPathComponent:file];
+}
+static void NGDiagLog(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+static void NGDiagLog(NSString *format, ...) {
+    if (!NGDiagInitialized || !NSThread.isMainThread) return;
+    va_list args;
+    va_start(args,format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSString *line = [NSString stringWithFormat:@"%.2f [%@] %@\n",NSDate.date.timeIntervalSince1970,NGDiagSkipGrid ? @"native-only" : @"grid",message];
+    NSURL *url = NGDiagURL(@"LCNativeGrid-diagnostics.txt");
+    if (!url) return;
+    @try {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm fileExistsAtPath:url.path]) [fm createFileAtPath:url.path contents:nil attributes:nil];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:url.path];
+        [handle seekToEndOfFile];
+        [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } @catch (__unused NSException *e) {}
+}
+static void NGDiagInitialize(void) {
+    if (NGDiagInitialized || !NGHost()) return;
+    NGDiagInitialized = YES;
+    NSURL *flag = NGDiagURL(@"LCNativeGrid-native-test.flag");
+    NGDiagSkipGrid = flag && [NSFileManager.defaultManager fileExistsAtPath:flag.path];
+    NSURL *log = NGDiagURL(@"LCNativeGrid-diagnostics.txt");
+    NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:log.path error:NULL][NSFileSize];
+    if (size.unsignedLongLongValue > 262144) [NSData.data writeToURL:log atomically:YES];
+    NSBundle *bundle = NGGet(NSUserDefaults.class,@"lcMainBundle");
+    NGDiagLog(@"SESSION START pid=%d LC=%@ iOS=%@ tweak=%@",getpid(),
+        bundle.infoDictionary[@"CFBundleShortVersionString"],UIDevice.currentDevice.systemVersion,NGVersion);
+}
+static void NGDiagNativeNext(void) {
+    NSURL *flag = NGDiagURL(@"LCNativeGrid-native-test.flag");
+    BOOL ok = flag && [NSData.data writeToURL:flag atomically:YES];
+    NGDiagLog(@"native-only next launch requested: %@",ok ? @"OK" : @"FAILED");
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:ok ? @"Native-only test ready" : @"Could not enable native-only test"
+        message:ok ? @"Fully quit and reopen LiveContainer, test two apps and the LCSwitcher drawer, then share LCNativeGrid-diagnostics.txt from Files. To restore grid, delete LCNativeGrid-native-test.flag in the same folder and restart." : @"Check that LiveContainer's Documents folder is accessible."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    // Present from the existing key window; no window or controller is created for logging.
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (!w.isKeyWindow || !w.rootViewController) continue;
+            UIViewController *top = w.rootViewController;
+            while (top.presentedViewController) top = top.presentedViewController;
+            [top presentViewController:a animated:YES completion:nil];
+            return;
+        }
+    }
+}
+
 static BOOL NGFlag(id value) {
     // Unexpected non-scalar metadata is treated as restricted.
     return value != nil && (![value respondsToSelector:@selector(boolValue)] || [value boolValue]);
@@ -348,6 +407,7 @@ static UIImage *NGIcon(NGEntry *entry) {
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"Native list" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self showNative]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Next launch: native-only test" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { NGDiagNativeNext(); }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = self.view;
     sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),CGRectGetMidY(self.view.bounds),1,1);
@@ -392,6 +452,7 @@ static UIImage *NGIcon(NGEntry *entry) {
     NSURL *url = [self launchURL:entry];
     if (!url) return;
     [self.view endEditing:YES];
+    NGDiagLog(@"grid launch via native URL route");
     // The native hosting controller stays active and receives the deep link.
     [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
         if (!success && self.view.window && !self.presentedViewController) {
@@ -416,7 +477,8 @@ static UIImage *NGIcon(NGEntry *entry) {
         }];
         UIAction *manage = [UIAction actionWithTitle:@"Open native list" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf showNative]; }];
         UIAction *options = [UIAction actionWithTitle:@"Grid settings" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf showOptions]; }];
-        return [UIMenu menuWithTitle:entry.name children:@[run,copy,manage,options]];
+        UIAction *diagnose = [UIAction actionWithTitle:@"Next launch: native-only test" image:[UIImage systemImageNamed:@"stethoscope"] identifier:nil handler:^(__kindof UIAction *a) { NGDiagNativeNext(); }];
+        return [UIMenu menuWithTitle:entry.name children:@[run,copy,manage,options,diagnose]];
     }];
 }
 @end
@@ -460,9 +522,11 @@ static void NGAttach(UIViewController *banner) {
             if (NGRead().count == 0) return;
             grid = [NGGrid new]; grid.host = h;
             objc_setAssociatedObject(h,&NGGridKey,grid,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NGDiagLog(@"mount: host=%@ scroll=%@ parent=%@ childrenBefore=%lu",NSStringFromClass(h.class),NSStringFromClass(sc.class),NSStringFromClass(sc.superview.class),(unsigned long)h.childViewControllers.count);
             [h addChildViewController:grid];
             [grid mountReplacing:sc];
             [grid didMoveToParentViewController:h];
+            NGDiagLog(@"mount: childrenAfter=%lu nativeAlpha=%.2f nativeInteraction=%d",(unsigned long)h.childViewControllers.count,sc.alpha,sc.userInteractionEnabled);
             NSLog(@"[LCNativeGrid %@] Replaced Apps scroll viewport",NGVersion);
         } else {
             [grid mountReplacing:sc];
@@ -486,8 +550,7 @@ static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     return original;
 }
 
-// LCSwitcher compatibility: repair only the display state, never its launch or
-// termination routing. The native registry is authoritative for live containers.
+// Read only: compare switcher arguments with the native registry.
 static Class NGClass(NSString *name) {
     return NSClassFromString(name) ?: NSClassFromString([@"LiveContainer." stringByAppendingString:name]) ?:
         NSClassFromString([@"LiveContainerSwiftUI." stringByAppendingString:name]);
@@ -518,118 +581,95 @@ static NSArray<NSString *> *NGSwitcherContainers(id app) {
     }
     return uuids.array;
 }
-// Search the existing visible native view hierarchy in z-order. Do not call
-// MultitaskDockManager.shared: constructing it can create a dock/window.
-static NSString *NGFrontUUID(UIView *view, Class decorated, Class manager) {
-    if (!view.window || view.hidden || view.alpha < 0.1) return nil;
-    UIResponder *responder = view.nextResponder;
-    if (decorated && [responder isKindOfClass:decorated]) {
-        NSString *uuid = NGString(NGGet(responder,@"dataUUID"));
-        if (NGIsUsing(manager,uuid)) return uuid;
-    }
-    for (UIView *child in [view.subviews reverseObjectEnumerator]) {
-        NSString *uuid = NGFrontUUID(child,decorated,manager);
-        if (uuid) return uuid;
-    }
-    return nil;
+
+static NSInteger NGDiagMultitaskMode = -1;
+static void (*NGDiagOriginalMode)(id,SEL,BOOL);
+static NSArray *(*NGDiagOriginalScenes)(id,SEL);
+static id (*NGDiagOriginalTop)(id,SEL);
+static void (*NGDiagOriginalReload)(id,SEL,NSArray *,NSString *,NSString *,NSSet *);
+static NSUInteger NGDiagCount(id collection) {
+    return [collection respondsToSelector:@selector(count)] ? [collection count] : 0;
 }
-static NSString *NGSwitcherForeground(Class manager) {
-    Class decorated = NGClass(@"DecoratedAppSceneViewController");
-    if (!decorated) return nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *win in [((UIWindowScene *)scene).windows reverseObjectEnumerator]) {
-            if (win.hidden || win.alpha < 0.1) continue;
-            NSString *uuid = NGFrontUUID(win,decorated,manager);
-            if (uuid) return uuid;
-        }
+static void NGDiagMode(id self,SEL cmd,BOOL hidden) {
+    NGDiagMultitaskMode = hidden;
+    NGDiagOriginalMode(self,cmd,hidden);
+}
+static NSArray *NGDiagScenes(id self,SEL cmd) {
+    NSArray *result = NGDiagOriginalScenes(self,cmd);
+    static NSUInteger last = NSUIntegerMax;
+    NSUInteger count = NGDiagCount(result);
+    if (last != count) { last = count; NGDiagLog(@"switcher allActiveDecoratedSceneVCs=%lu",(unsigned long)count); }
+    return result;
+}
+static id NGDiagTop(id self,SEL cmd) {
+    id result = NGDiagOriginalTop(self,cmd);
+    NGDiagLog(@"switcher topmostVisibleDecoratedSceneVC=%d dataUUIDPresent=%d",result!=nil,NGString(NGGet(result,@"dataUUID"))!=nil);
+    return result;
+}
+static void NGDiagReload(id self,SEL cmd,NSArray *apps,NSString *folder,NSString *foreground,NSSet *running) {
+    if (NSThread.isMainThread) {
+        @try {
+            Class manager = NGClass(@"MultitaskManager");
+            SEL activeSel = NSSelectorFromString(@"isMultitasking");
+            NSInteger active = [manager respondsToSelector:activeSel] ? ((BOOL(*)(id,SEL))objc_msgSend)(manager,activeSel) : -1;
+            NSUInteger defaultPresent=0, switcherMatched=0, switcherFgMatched=0, folderMatched=0, registryDefault=0, registryAny=0;
+            for (id app in apps) {
+                NSString *uuid=NGString(NGGet(app,@"dataUUID"));
+                NSString *appFolder=NGString(NGGet(app,@"folderName"));
+                if (uuid) {
+                    defaultPresent++;
+                    if ([running containsObject:uuid]) switcherMatched++;
+                    if ([uuid isEqualToString:foreground]) switcherFgMatched++;
+                    if (NGIsUsing(manager,uuid)) registryDefault++;
+                }
+                if (appFolder && [appFolder isEqualToString:folder]) folderMatched++;
+                for (NSString *candidate in NGSwitcherContainers(app)) {
+                    if (NGIsUsing(manager,candidate)) { registryAny++; break; }
+                }
+            }
+            NGDiagLog(@"drawer reload: mode=%ld managerActive=%ld registrySelector=%d apps=%lu defaultUUID=%lu suppliedRunning=%lu suppliedForeground=%d suppliedFolder=%d matchedRunning=%lu matchedForeground=%lu matchedFolder=%lu registryDefaultApps=%lu registryAnyContainerApps=%lu",
+                (long)NGDiagMultitaskMode,(long)active,[manager respondsToSelector:NSSelectorFromString(@"isUsingWithContainer:")],
+                (unsigned long)NGDiagCount(apps),(unsigned long)defaultPresent,(unsigned long)NGDiagCount(running),
+                NGString(foreground)!=nil,NGString(folder)!=nil,(unsigned long)switcherMatched,(unsigned long)switcherFgMatched,
+                (unsigned long)folderMatched,(unsigned long)registryDefault,(unsigned long)registryAny);
+        } @catch (__unused NSException *e) { NGDiagLog(@"drawer inspection exception"); }
     }
-    return nil;
+    NGDiagOriginalReload(self,cmd,apps,folder,foreground,running);
 }
-static char NGSwitcherStatusKey;
-static void (*NGOriginalSwitcherReload)(id,SEL,NSArray *,NSString *,NSString *,NSSet *);
-static UIView *(*NGOriginalSwitcherRow)(id,SEL,id,BOOL,BOOL,BOOL);
-static UIView *(*NGOriginalSwitcherTile)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL);
-static NSInteger NGSwitcherStatus(id drawer, id app) {
-    NSString *folder = NGString(NGGet(app,@"folderName"));
-    NSDictionary *statuses = objc_getAssociatedObject(drawer,&NGSwitcherStatusKey);
-    return folder ? [statuses[folder] integerValue] : 0;
-}
-static UIView *NGSwitcherRow(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned) {
-    NSInteger status = NGSwitcherStatus(self,app);
-    return NGOriginalSwitcherRow(self,cmd,app,foreground || status == 2,running || status > 0,pinned);
-}
-static UIView *NGSwitcherTile(id self,SEL cmd,id app,BOOL foreground,BOOL running,BOOL pinned,NSUInteger columns,BOOL showName) {
-    NSInteger status = NGSwitcherStatus(self,app);
-    return NGOriginalSwitcherTile(self,cmd,app,foreground || status == 2,running || status > 0,pinned,columns,showName);
-}
-static void NGSwitcherReload(id self,SEL cmd,NSArray *apps,NSString *folder,NSString *foreground,NSSet *running) {
-    Class manager = NGClass(@"MultitaskManager");
-    SEL activeSel = NSSelectorFromString(@"isMultitasking");
-    if (!NSThread.isMainThread || ![manager respondsToSelector:activeSel] ||
-        !((BOOL(*)(id,SEL))objc_msgSend)(manager,activeSel) ||
-        ![manager respondsToSelector:NSSelectorFromString(@"isUsingWithContainer:")] ||
-        ![apps isKindOfClass:NSArray.class]) {
-        NGOriginalSwitcherReload(self,cmd,apps,folder,foreground,running);
-        return;
-    }
-    NSMutableDictionary *statuses = [NSMutableDictionary new];
-    NSMutableSet *displayRunning = [running isKindOfClass:NSSet.class] ? [running mutableCopy] : [NSMutableSet new];
-    NSString *actualForeground = NGIsUsing(manager,foreground) ? foreground : NGSwitcherForeground(manager);
-    NSString *displayForeground = foreground;
-    NSString *displayFolder = folder;
-    // The drawer uses the default LCDataUUID, while a running window can use a
-    // different LCContainers folder. Translate only for display and sorting.
-    for (id app in apps) {
-        NSString *appFolder = NGString(NGGet(app,@"folderName"));
-        if (!appFolder) continue;
-        NSString *displayUUID = NGString(NGGet(app,@"dataUUID"));
-        BOOL isRunning = NO, isForeground = NO;
-        for (NSString *uuid in NGSwitcherContainers(app)) {
-            if (!NGIsUsing(manager,uuid)) continue;
-            isRunning = YES;
-            if ([uuid isEqualToString:actualForeground]) isForeground = YES;
-        }
-        if (!isRunning) continue;
-        statuses[appFolder] = @(isForeground ? 2 : 1);
-        if (displayUUID) [displayRunning addObject:displayUUID];
-        if (isForeground) {
-            if (displayUUID) displayForeground = displayUUID;
-            displayFolder = appFolder;
-        }
-    }
-    // Render hooks also cover older drawer builds that use runningFolder only,
-    // or entries without a default UUID. Keep the scope of the snapshot local.
-    id previous = objc_getAssociatedObject(self,&NGSwitcherStatusKey);
-    objc_setAssociatedObject(self,&NGSwitcherStatusKey,statuses,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    @try {
-        NGOriginalSwitcherReload(self,cmd,apps,displayFolder,displayForeground,displayRunning);
-    } @finally {
-        objc_setAssociatedObject(self,&NGSwitcherStatusKey,previous,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-static BOOL NGHasMethod(Class cls, SEL selector, unsigned int argc) {
-    Method method = class_getInstanceMethod(cls,selector);
+static BOOL NGDiagnosticHasMethod(Class cls, SEL selector, unsigned int argc) {
+    Method method = cls ? class_getInstanceMethod(cls,selector) : NULL;
     return method && method_getNumberOfArguments(method) == argc;
 }
-static void NGInstallSwitcherCompatibility(void) {
-    if (NGOriginalSwitcherReload || !NGHost()) return;
-    Class cls = NSClassFromString(@"LCSwitcherDrawerView");
-    if (!cls) return;
+static void NGDiagnosticInstall(void) {
+    Class drawer = NSClassFromString(@"LCSwitcherDrawerView");
+    Class controller = NSClassFromString(@"LCSwitcherOverlayController");
     SEL reload = NSSelectorFromString(@"reloadWithApps:runningFolder:foregroundUUID:runningUUIDs:");
-    SEL row = NSSelectorFromString(@"createGlassListRowWithApp:isForeground:isRunning:isPinned:");
-    SEL tile = NSSelectorFromString(@"createAppTileWithApp:isForeground:isRunning:isPinned:columns:showName:");
-    if (!NGHasMethod(cls,reload,6)) return;
-    if (NGHasMethod(cls,row,6)) NGOriginalSwitcherRow = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL))NGHook(cls,row,(IMP)NGSwitcherRow);
-    if (NGHasMethod(cls,tile,8)) NGOriginalSwitcherTile = (UIView *(*)(id,SEL,id,BOOL,BOOL,BOOL,NSUInteger,BOOL))NGHook(cls,tile,(IMP)NGSwitcherTile);
-    NGOriginalSwitcherReload = (void(*)(id,SEL,NSArray *,NSString *,NSString *,NSSet *))NGHook(cls,reload,(IMP)NGSwitcherReload);
-    if (NGOriginalSwitcherReload) NSLog(@"[LCNativeGrid %@] LCSwitcher display compatibility installed",NGVersion);
+    SEL mode = NSSelectorFromString(@"setAutoRotateRowHidden:");
+    SEL scenes = NSSelectorFromString(@"allActiveDecoratedSceneVCs");
+    SEL top = NSSelectorFromString(@"topmostVisibleDecoratedSceneVC");
+    if (!NGDiagOriginalReload && NGDiagnosticHasMethod(drawer,reload,6))
+        NGDiagOriginalReload = (void(*)(id,SEL,NSArray *,NSString *,NSString *,NSSet *))NGHook(drawer,reload,(IMP)NGDiagReload);
+    if (!NGDiagOriginalMode && NGDiagnosticHasMethod(drawer,mode,3))
+        NGDiagOriginalMode = (void(*)(id,SEL,BOOL))NGHook(drawer,mode,(IMP)NGDiagMode);
+    if (!NGDiagOriginalScenes && NGDiagnosticHasMethod(controller,scenes,2))
+        NGDiagOriginalScenes = (NSArray *(*)(id,SEL))NGHook(controller,scenes,(IMP)NGDiagScenes);
+    if (!NGDiagOriginalTop && NGDiagnosticHasMethod(controller,top,2))
+        NGDiagOriginalTop = (id(*)(id,SEL))NGHook(controller,top,(IMP)NGDiagTop);
+    static NSInteger previous=-1;
+    NSInteger mask = (drawer!=nil) | ((controller!=nil)<<1) | ((NGDiagOriginalReload!=NULL)<<2) |
+        ((NGDiagOriginalMode!=NULL)<<3) | ((NGDiagOriginalScenes!=NULL)<<4) | ((NGDiagOriginalTop!=NULL)<<5);
+    if (previous != mask) {
+        previous=mask;
+        NGDiagLog(@"LCSwitcher hooks: drawerClass=%d controllerClass=%d reload=%d mode=%d scenes=%d top=%d",
+            drawer!=nil,controller!=nil,NGDiagOriginalReload!=NULL,NGDiagOriginalMode!=NULL,NGDiagOriginalScenes!=NULL,NGDiagOriginalTop!=NULL);
+    }
 }
-
 static void NGInstall(void) {
-    NGInstallSwitcherCompatibility();
+    if (!NGHost()) return;
+    NGDiagInitialize();
+    NGDiagnosticInstall();
     static BOOL installed = NO;
-    if (installed || !NGHost()) return;
+    if (installed || NGDiagSkipGrid) return;
     Class cls = NSClassFromString(@"LiveContainerSwiftUI.LCAppBannerViewController");
     if (!cls) cls = NSClassFromString(@"LiveContainer.LCAppBannerViewController");
     if (!cls) cls = NSClassFromString(@"LCAppBannerViewController");
@@ -638,6 +678,7 @@ static void NGInstall(void) {
     NGOriginalAppear = (void(*)(id,SEL,BOOL))NGHook(cls,@selector(viewDidAppear:),(IMP)NGAppear);
     NGOriginalLayout = (void(*)(id,SEL))NGHook(cls,@selector(viewDidLayoutSubviews),(IMP)NGLayout);
     installed = YES;
+    NGDiagLog(@"native banner hooks installed");
     NSLog(@"[LCNativeGrid %@] Native banner hooks installed",NGVersion);
 }
 __attribute__((constructor)) static void NGStart(void) {
