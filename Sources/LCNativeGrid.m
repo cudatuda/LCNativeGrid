@@ -1339,12 +1339,16 @@ static UIImage *NGIcon(NGEntry *entry) {
     params.visiblePath = [UIBezierPath bezierPathWithRoundedRect:cell.icon.bounds cornerRadius:radius];
     return [[UITargetedPreview alloc] initWithView:cell.icon parameters:params];
 }
+- (NSIndexPath *)indexPathFromConfiguration:(UIContextMenuConfiguration *)configuration {
+    id identifier = configuration.identifier;
+    return [identifier isKindOfClass:NSIndexPath.class] ? identifier : nil;
+}
 - (UITargetedPreview *)collectionView:(UICollectionView *)collectionView previewForHighlightingContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration {
-    NSIndexPath *path = [configuration.identifier isKindOfClass:NSIndexPath.class] ? (NSIndexPath *)configuration.identifier : nil;
+    NSIndexPath *path = [self indexPathFromConfiguration:configuration];
     return path ? [self previewForCellAtIndexPath:path collectionView:collectionView] : nil;
 }
 - (UITargetedPreview *)collectionView:(UICollectionView *)collectionView previewForDismissingContextMenuWithConfiguration:(UIContextMenuConfiguration *)configuration {
-    NSIndexPath *path = [configuration.identifier isKindOfClass:NSIndexPath.class] ? (NSIndexPath *)configuration.identifier : nil;
+    NSIndexPath *path = [self indexPathFromConfiguration:configuration];
     return path ? [self previewForCellAtIndexPath:path collectionView:collectionView] : nil;
 }
 @end
