@@ -2,7 +2,7 @@ name: Build iOS tweak
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [diagnostics/lcswitcher]
 permissions:
   contents: read
 jobs:
