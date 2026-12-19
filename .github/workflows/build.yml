@@ -10,6 +10,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - run: python3 Tests/check_native_launch.py
       - run: bash build.sh
       - run: |
           file dist/LCNativeGrid.dylib
