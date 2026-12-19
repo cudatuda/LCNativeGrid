@@ -1,4 +1,4 @@
-# LCNativeGrid — 0.2.0 (experimental)
+# LCNativeGrid — 0.2.1 (experimental)
 
 Host-only tweak for LiveContainer 3.8+. The Apps tab automatically displays a grid with app icons; no extra toolbar button, separate navigation screen, window or repeating timer.
 
@@ -14,12 +14,12 @@ Tap an icon to launch. Long-press an icon for actions, grid settings (4 or 5 col
 
 ## Implementation and limitations
 
-- The existing SwiftUI app-list hosting controller, navigation bar and tab bar remain intact. The original scroll viewport is hidden while a UIKit collection view occupies its exact area. This is a scoped view substitution, not a binary patch of SwiftUI's LazyVStack.
+- The existing SwiftUI app-list hosting controller, navigation bar and tab bar remain intact. A UIKit collection view covers the original scroll viewport without changing its alpha or touch state. This is a scoped view substitution, not a binary patch of SwiftUI's LazyVStack.
 - Banner appearance/layout events discover the viewport; directory change events and app activation refresh the grid. No polling and no window-level hooks.
 - App launch and authentication use LiveContainer's normal URL route. No changes to app bundles/metadata.
 - Hidden apps are never listed in the grid, and ambiguous or unsupported entries require the native list. The stock list also provides full app settings, container selection and native context menus. Grid context menus provide Run, Copy launch URL, Native list and Grid settings, not all native actions.
 - Search, alphabetical/reverse alphabetical, date and custom-order modes are supported when the corresponding metadata is readable; default ordering is alphabetical.
-- Compatibility with LCSwitcher and live layout on recent iOS versions requires device testing. If no compatible scroll viewport is found or app metadata cannot be read, the stock list remains accessible.
+- LCSwitcher compatibility: when its known drawer selectors exist, the tweak supplements running/foreground display state from LiveContainer's native multitask registry and visible decorated windows, including alternate data containers. This is display-only, leaves LCSwitcher's action routing unchanged and requires device testing. If no native multitask state is available, the original drawer behaves unchanged. If no compatible scroll viewport is found or app metadata cannot be read, the stock list remains accessible.
 
 ## Build locally
 
