@@ -16,4 +16,8 @@ assert "lastLaunched" in src, "Include lastLaunched in reload/sort state"
 assert "container-folder-name" in src, "Copy launch URLs with the selected container"
 assert "darkModeIcon" in src and "hasBorder:" in src, "Honor LiveContainer icon style and border"
 assert "count > 1" in src, "Fast-fail ambiguous native banner matches"
+assert "UITableViewStyleInsetGrouped" in src, "Present native inset-grouped Grid Settings"
+assert "ellipsis.circle" in src, "Install a native Apps navigation menu button"
+assert "previewForHighlightingContextMenuWithConfiguration" in src, "Use native context-menu icon previews"
+assert "UIRefreshControl" in src, "Support pull-to-refresh"
 print("Native launch source invariants passed")
