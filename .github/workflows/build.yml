@@ -13,7 +13,7 @@ jobs:
       - run: bash build.sh
       - run: |
           file dist/LCNativeGrid.dylib
-          lipo -verify_arch arm64 dist/LCNativeGrid.dylib
+          lipo dist/LCNativeGrid.dylib -verify_arch arm64
           codesign --verify --verbose=2 dist/LCNativeGrid.dylib
       - uses: actions/upload-artifact@v4
         with:
