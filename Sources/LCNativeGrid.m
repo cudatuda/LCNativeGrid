@@ -1,14 +1,13 @@
-#if __has_include(<UIKit/UIKit.h>)
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#else
-#import "SDKShim.h"
-#endif
+#import <fcntl.h>
+#import <unistd.h>
 
 // Host-only, read-only launcher. Native LiveContainer owns actual launch/auth.
 static NSString *const NGColumns = @"LCNativeGrid.columns";
-static char NGButtonKey;
+static char NGGridKey, NGPendingKey;
+static NSString *const NGVersion = @"0.2.0";
 static id NGGet(id obj, NSString *name) {
     SEL s = NSSelectorFromString(name);
     return [obj respondsToSelector:s] ? ((id(*)(id,SEL))objc_msgSend)(obj,s) : nil;
@@ -38,18 +37,26 @@ static NSDictionary *NGVisibleInfo(NSURL *url) {
 @property(nonatomic,strong) NSURL *url;
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic,copy) NSString *folder;
+@property(nonatomic,copy) NSString *bundleId;
+@property(nonatomic,strong) NSDate *lastLaunched;
+@property(nonatomic,strong) NSDate *installationDate;
 @property(nonatomic) BOOL locked;
 @end
 @implementation NGEntry
 @end
 
-static NSArray<NGEntry *> *NGRead(void) {
+static NSArray<NSURL *> *NGRoots(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray *roots = [NSMutableArray new];
     NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
     if (docs) [roots addObject:[docs URLByAppendingPathComponent:@"Applications"]];
     NSURL *group = NGGet(NSClassFromString(@"LCSharedUtils"), @"appGroupPath");
     if ([group isKindOfClass:NSURL.class]) [roots addObject:[group URLByAppendingPathComponent:@"LiveContainer/Applications"]];
+    return roots;
+}
+static NSArray<NGEntry *> *NGRead(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *roots = NGRoots();
     NSMutableDictionary *counts = [NSMutableDictionary new];
     NSMutableSet *paths = [NSMutableSet new];
     NSMutableArray *entries = [NSMutableArray new];
@@ -69,12 +76,33 @@ static NSArray<NGEntry *> *NGRead(void) {
             entry.name = [name isKindOfClass:NSString.class] ? name : folder.stringByDeletingPathExtension;
             NSDictionary *meta = [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"LCAppInfo.plist"]];
             entry.locked = NGFlag(meta[@"isLocked"]) || NGFlag(info[@"isLocked"]);
+            entry.bundleId = [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class] ? info[@"CFBundleIdentifier"] : @"";
+            if ([meta[@"lastLaunched"] isKindOfClass:NSDate.class]) entry.lastLaunched = meta[@"lastLaunched"];
+            if ([meta[@"installationDate"] isKindOfClass:NSDate.class]) entry.installationDate = meta[@"installationDate"];
             [entries addObject:entry];
         }
     }
     NSMutableArray *safe = [NSMutableArray new];
     for (NGEntry *entry in entries) if ([counts[entry.folder] integerValue] == 1) [safe addObject:entry];
-    [safe sortUsingComparator:^NSComparisonResult(NGEntry *a, NGEntry *b) { return [a.name localizedStandardCompare:b.name]; }];
+    NSUserDefaults *prefs = NGGet(NSClassFromString(@"LCUtils"), @"appGroupUserDefault");
+    NSString *sort = [prefs stringForKey:@"LCAppSortType"];
+    NSArray *order = [prefs arrayForKey:@"LCCustomSortOrder"] ?: @[];
+    [safe sortUsingComparator:^NSComparisonResult(NGEntry *a, NGEntry *b) {
+        if ([sort isEqualToString:@"custom"]) {
+            NSUInteger ai = [order indexOfObject:[NSString stringWithFormat:@"%@:%@",a.bundleId,a.folder]];
+            NSUInteger bi = [order indexOfObject:[NSString stringWithFormat:@"%@:%@",b.bundleId,b.folder]];
+            if (ai != bi) return ai < bi ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if ([sort isEqualToString:@"last_launched"] || [sort isEqualToString:@"installationDate"]) {
+            NSDate *ad = [sort isEqualToString:@"last_launched"] ? a.lastLaunched : a.installationDate;
+            NSDate *bd = [sort isEqualToString:@"last_launched"] ? b.lastLaunched : b.installationDate;
+            if (ad && !bd) return NSOrderedAscending;
+            if (!ad && bd) return NSOrderedDescending;
+            if (ad && bd && [ad compare:bd] != NSOrderedSame) return [bd compare:ad];
+        }
+        return [sort isEqualToString:@"reverse_alphabetical"] ?
+            [b.name localizedStandardCompare:a.name] : [a.name localizedStandardCompare:b.name];
+    }];
     return safe;
 }
 static UIImage *NGIcon(NGEntry *entry) {
@@ -127,6 +155,20 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic,strong) NSArray<NGEntry *> *shown;
 @property(nonatomic,strong) NSCache *icons;
 @property(nonatomic) NSInteger columns;
+@property(nonatomic,weak) UIScrollView *nativeScroll;
+@property(nonatomic,weak) UIViewController *host;
+@property(nonatomic) BOOL nativeMode;
+@property(nonatomic) BOOL reloadPending;
+@property(nonatomic) CGFloat originalAlpha;
+@property(nonatomic) BOOL originalInteraction;
+@property(nonatomic) BOOL originalAccessibilityHidden;
+@property(nonatomic,strong) UITapGestureRecognizer *returnGesture;
+@property(nonatomic,strong) NSMutableArray *watchers;
+@property(nonatomic,copy) NSArray<NSString *> *displaySignature;
+- (void)mountReplacing:(UIScrollView *)scroll;
+- (void)requestReload;
+- (void)showGrid;
+- (void)showNative;
 @end
 @implementation NGGrid
 - (void)viewDidLoad {
@@ -141,26 +183,176 @@ static UIImage *NGIcon(NGEntry *entry) {
     layout.minimumInteritemSpacing = 0; layout.minimumLineSpacing = 12;
     self.grid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     self.grid.backgroundColor = UIColor.systemBackgroundColor;
-    self.grid.alwaysBounceVertical = YES; self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.grid.alwaysBounceVertical = YES;
+    self.grid.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever; self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.grid.dataSource = self; self.grid.delegate = self;
     [self.grid registerClass:NGCell.class forCellWithReuseIdentifier:@"app"];
     self.empty = [UILabel new]; self.empty.textColor = UIColor.secondaryLabelColor; self.empty.textAlignment = NSTextAlignmentCenter;
-    self.empty.numberOfLines = 0; self.empty.text = @"No visible apps\nUse the native list for hidden or unsupported apps.";
+    self.empty.numberOfLines = 0; self.empty.text = @"No matching apps\nLong press here for grid settings or the native list.";
     [self.view addSubview:self.search]; [self.view addSubview:self.grid]; [self.view addSubview:self.empty];
-    self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"square.grid.3x3"] style:UIBarButtonItemStylePlain target:self action:@selector(changeColumns)],
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadApps)]
-    ];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadNotification:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadNotification:) name:NSUserDefaultsDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(nativeSearchChanged:) name:UITextFieldTextDidChangeNotification object:nil];
+    self.watchers = [NSMutableArray new];
+    for (NSURL *root in NGRoots()) {
+        int fd = open(root.fileSystemRepresentation, O_EVTONLY);
+        if (fd < 0) continue;
+        dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE, dispatch_get_main_queue());
+        if (!source) { close(fd); continue; }
+        __weak NGGrid *weakSelf = self;
+        dispatch_source_set_event_handler(source, ^{ [weakSelf requestReload]; });
+        dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+        [self.watchers addObject:source];
+        dispatch_resume(source);
+    }
+    // A long press on empty space also offers grid options.
+    UILongPressGestureRecognizer *blank = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(blankLongPress:)];
+    blank.cancelsTouchesInView = NO;
+    [self.empty addGestureRecognizer:blank];
+    self.empty.userInteractionEnabled = YES;
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    for (dispatch_source_t source in self.watchers) dispatch_source_cancel(source);
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds; UIEdgeInsets insets = self.view.safeAreaInsets;
-    self.search.frame = CGRectMake(insets.left+8,insets.top,b.size.width-insets.left-insets.right-16,52);
-    self.grid.frame = CGRectMake(insets.left+12,insets.top+52,b.size.width-insets.left-insets.right-24,b.size.height-insets.top-insets.bottom-52);
-    self.empty.frame = CGRectMake(insets.left+24,insets.top+76,b.size.width-insets.left-insets.right-48,100);
+    // The replacement occupies precisely the original scroll viewport, including
+    // safe areas, but is never mounted over a navigation or tab bar.
+    CGFloat top = insets.top;
+    self.search.frame = CGRectMake(insets.left+8,top,MAX(0,b.size.width-insets.left-insets.right-16),52);
+    CGRect next = CGRectMake(insets.left+12,top+52,MAX(0,b.size.width-insets.left-insets.right-24),MAX(0,b.size.height-top-insets.bottom-52));
+    if (self.grid.frame.size.width != next.size.width) [self.grid.collectionViewLayout invalidateLayout];
+    self.grid.frame = next;
+    self.empty.frame = CGRectMake(insets.left+24,top+76,MAX(0,b.size.width-insets.left-insets.right-48),100);
 }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reloadApps]; }
-- (void)reloadApps { self.all = NGRead(); [self.icons removeAllObjects]; [self searchBar:self.search textDidChange:self.search.text ?: @""]; }
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self requestReload]; }
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    // Return to the grid after leaving Apps (including native management).
+    if (self.nativeMode) [self showGrid];
+}
+- (void)reloadNotification:(NSNotification *)note { [self requestReload]; }
+- (void)requestReload {
+    if (!NSThread.isMainThread) {
+        __weak NGGrid *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf requestReload]; });
+        return;
+    }
+    if (self.reloadPending) return;
+    self.reloadPending = YES;
+    __weak NGGrid *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NGGrid *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.reloadPending = NO;
+        if (!strongSelf.nativeMode && strongSelf.viewIfLoaded.window) [strongSelf reloadApps];
+    });
+}
+- (void)reloadApps {
+    NSArray *fresh = NGRead();
+    NSMutableArray *signature = [NSMutableArray new];
+    for (NGEntry *e in fresh) {
+        [signature addObject:[NSString stringWithFormat:@"%@|%@|%d",e.url.path,e.name,e.locked]];
+    }
+    self.all = fresh;
+    if ([self.displaySignature isEqualToArray:signature]) return;
+    self.displaySignature = signature;
+    [self.icons removeAllObjects];
+    [self searchBar:self.search textDidChange:self.search.text ?: @""];
+}
+- (void)nativeSearchChanged:(NSNotification *)note {
+    UITextField *field = note.object;
+    if (![field isKindOfClass:UISearchTextField.class] || field == self.search.searchTextField) return;
+    UINavigationController *nav = self.host.navigationController;
+    if (nav.topViewController != self.host || ![field isDescendantOfView:nav.navigationBar]) return;
+    self.search.text = field.text ?: @"";
+    [self searchBar:self.search textDidChange:self.search.text];
+}
+- (void)restoreNativeScroll {
+    UIScrollView *scroll = self.nativeScroll;
+    if (!scroll) return;
+    scroll.alpha = self.originalAlpha;
+    scroll.userInteractionEnabled = self.originalInteraction;
+    scroll.accessibilityElementsHidden = self.originalAccessibilityHidden;
+    if (self.returnGesture) [scroll removeGestureRecognizer:self.returnGesture];
+    self.returnGesture = nil;
+}
+- (void)mountReplacing:(UIScrollView *)scroll {
+    // Only the app-list scroll view is substituted. No extra UIWindow, no
+    // toolbar writes and no navigation push. The native SwiftUI host stays alive.
+    if (!scroll.superview || !self.host || self.host.navigationController.topViewController != self.host) return;
+    if (self.nativeScroll != scroll) {
+        [self restoreNativeScroll];
+        self.nativeScroll = scroll;
+        self.originalAlpha = scroll.alpha;
+        self.originalInteraction = scroll.userInteractionEnabled;
+        self.originalAccessibilityHidden = scroll.accessibilityElementsHidden;
+    }
+    if (self.nativeMode) {
+        self.view.hidden = YES;
+        if (!self.returnGesture) {
+            self.returnGesture = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showGrid)];
+            self.returnGesture.numberOfTapsRequired = 2;
+            self.returnGesture.numberOfTouchesRequired = 2;
+            self.returnGesture.cancelsTouchesInView = NO;
+            [scroll addGestureRecognizer:self.returnGesture];
+        }
+        return;
+    }
+    UIView *parent = scroll.superview;
+    if (self.view.superview != parent) {
+        [self.view removeFromSuperview];
+        self.view.translatesAutoresizingMaskIntoConstraints = NO;
+        [parent insertSubview:self.view aboveSubview:scroll];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.view.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
+            [self.view.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
+            [self.view.topAnchor constraintEqualToAnchor:scroll.topAnchor],
+            [self.view.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor]
+        ]];
+    }
+    if (self.returnGesture) { [scroll removeGestureRecognizer:self.returnGesture]; self.returnGesture = nil; }
+    scroll.alpha = 0;
+    scroll.userInteractionEnabled = NO;
+    scroll.accessibilityElementsHidden = YES;
+    self.view.hidden = NO;
+    [self requestReload];
+}
+- (void)showNative {
+    [self.view endEditing:YES];
+    self.nativeMode = YES;
+    self.view.hidden = YES;
+    [self restoreNativeScroll];
+    [self mountReplacing:self.nativeScroll];
+}
+- (void)showGrid {
+    if (!self.nativeMode) return;
+    self.nativeMode = NO;
+    self.displaySignature = nil;
+    [self mountReplacing:self.nativeScroll];
+}
+- (void)blankLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) [self showOptions];
+}
+- (void)showOptions {
+    if (self.presentedViewController) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Grid settings" message:@"Use the native list for full app management. Double-tap it with two fingers to return to the grid." preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber *n in @[@4,@5]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ columns",n] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            self.columns = n.integerValue;
+            [NSUserDefaults.standardUserDefaults setInteger:self.columns forKey:NGColumns];
+            [self.grid.collectionViewLayout invalidateLayout];
+            [self.grid reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Native list" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { [self showNative]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),CGRectGetMidY(self.view.bounds),1,1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
 - (void)changeColumns {
     self.columns = self.columns == 4 ? 5 : 4;
     [NSUserDefaults.standardUserDefaults setInteger:self.columns forKey:NGColumns];
@@ -168,7 +360,7 @@ static UIImage *NGIcon(NGEntry *entry) {
 }
 - (void)searchBar:(UISearchBar *)bar textDidChange:(NSString *)text {
     NSMutableArray *filtered = [NSMutableArray new];
-    for (NGEntry *e in self.all) if (!text.length || [e.name localizedCaseInsensitiveContainsString:text]) [filtered addObject:e];
+    for (NGEntry *e in self.all) if (!text.length || ([e.name localizedCaseInsensitiveContainsString:text] || [e.bundleId localizedCaseInsensitiveContainsString:text])) [filtered addObject:e];
     self.shown = filtered; self.empty.hidden = self.shown.count != 0; [self.grid reloadData];
 }
 - (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)section { return self.shown.count; }
@@ -185,68 +377,107 @@ static UIImage *NGIcon(NGEntry *entry) {
     CGFloat s = width <= 10 ? 0 : (width-10 < 66 ? width-10 : 66);
     return CGSizeMake(width >= 1 ? (NSInteger)width : 1,s+32);
 }
-- (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)path {
-    [cv deselectItemAtIndexPath:path animated:NO];
-    NGEntry *entry = self.shown[path.item];
+- (NSURL *)launchURL:(NGEntry *)entry {
+    NSString *scheme = NGGet(NSClassFromString(@"LCUtils"), @"appUrlScheme");
+    if (![scheme isKindOfClass:NSString.class] || !scheme.length) return nil;
+    NSURLComponents *c = [NSURLComponents new]; c.scheme = scheme; c.host = @"livecontainer-launch";
+    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name" value:entry.folder]];
+    return c.URL;
+}
+- (void)launchEntry:(NGEntry *)entry {
+    if (!NGHost() || self.nativeMode || self.host.navigationController.topViewController != self.host) return;
     BOOL valid = NO;
     for (NGEntry *fresh in NGRead()) if ([fresh.url.path isEqualToString:entry.url.path] && [fresh.folder isEqualToString:entry.folder]) { valid = YES; break; }
     if (!valid) { [self reloadApps]; return; }
-    NSString *scheme = NGGet(NSClassFromString(@"LCUtils"), @"appUrlScheme");
-    if (![scheme isKindOfClass:NSString.class] || !scheme.length) return;
-    NSURLComponents *c = [NSURLComponents new]; c.scheme = scheme; c.host = @"livecontainer-launch";
-    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name" value:entry.folder]];
-    NSURL *url = c.URL; if (!url) return;
-    // Return to the genuine app list BEFORE routing, so native alerts and
-    // LCSwitcher don't have to interact with an extra presented controller.
-    UINavigationController *nav = self.navigationController;
-    NSArray<UIViewController *> *stack = nav.viewControllers;
-    UIViewController *host = stack.count >= 2 ? stack[stack.count-2] : nil;
-    [self.view endEditing:YES]; [nav popViewControllerAnimated:NO];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
-            if (!success && host.view.window && !host.presentedViewController) {
-                UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Launch failed" message:@"Use the native LiveContainer list." preferredStyle:UIAlertControllerStyleAlert];
-                [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-                [host presentViewController:a animated:YES completion:nil];
-            }
+    NSURL *url = [self launchURL:entry];
+    if (!url) return;
+    [self.view endEditing:YES];
+    // The native hosting controller stays active and receives the deep link.
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+        if (!success && self.view.window && !self.presentedViewController) {
+            UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Launch failed" message:@"Try the native list." preferredStyle:UIAlertControllerStyleAlert];
+            [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:a animated:YES completion:nil];
+        }
+    }];
+}
+- (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)path {
+    [cv deselectItemAtIndexPath:path animated:NO];
+    if ((NSUInteger)path.item < self.shown.count) [self launchEntry:self.shown[path.item]];
+}
+- (UIContextMenuConfiguration *)collectionView:(UICollectionView *)cv contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)path point:(CGPoint)point {
+    if ((NSUInteger)path.item >= self.shown.count) return nil;
+    NGEntry *entry = self.shown[path.item];
+    __weak NGGrid *weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
+        UIAction *run = [UIAction actionWithTitle:@"Run" image:[UIImage systemImageNamed:@"play.fill"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf launchEntry:entry]; }];
+        UIAction *copy = [UIAction actionWithTitle:@"Copy launch URL" image:[UIImage systemImageNamed:@"link"] identifier:nil handler:^(__kindof UIAction *a) {
+            NSURL *url = [weakSelf launchURL:entry]; if (url) UIPasteboard.generalPasteboard.string = url.absoluteString;
         }];
-    });
+        UIAction *manage = [UIAction actionWithTitle:@"Open native list" image:[UIImage systemImageNamed:@"list.bullet"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf showNative]; }];
+        UIAction *options = [UIAction actionWithTitle:@"Grid settings" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf showOptions]; }];
+        return [UIMenu menuWithTitle:entry.name children:@[run,copy,manage,options]];
+    }];
 }
 @end
 
-@interface NGAction : NSObject
-@property(nonatomic,weak) UINavigationController *nav;
-@property(nonatomic,weak) UIViewController *host;
-- (void)openGrid;
-@end
-@implementation NGAction
-- (void)openGrid {
-    if (!NGHost() || self.nav.topViewController != self.host || self.host.presentedViewController) return;
-    [self.nav pushViewController:[NGGrid new] animated:YES];
+// Banner lifecycle is a reliable marker for the actual Apps view. Replacing
+// its enclosing SwiftUI scroll viewport avoids any global window discovery.
+static UIScrollView *NGFindScroll(UIView *banner, UIView *hostView) {
+    for (UIView *p = banner.superview; p && p != hostView; p = p.superview) {
+        if ([p isKindOfClass:UIScrollView.class] && ![p isKindOfClass:UICollectionView.class] &&
+            ![p isKindOfClass:UITableView.class]) return (UIScrollView *)p;
+    }
+    // A root scroll view is deliberately unsupported: replacing it could cover other tabs.
+    return nil;
 }
-@end
-
-// Only the app-banner controller is hooked; no UIWindow or global UIView hooks.
 static void NGAttach(UIViewController *banner) {
-    if (!banner.view.window || !NGHost()) return;
+    if (!banner.viewIfLoaded.window || !NGHost()) return;
     UINavigationController *nav = banner.navigationController;
     UIViewController *host = nav.topViewController;
-    if (!nav || !host || [host isKindOfClass:NGGrid.class] || host.presentedViewController) return;
+    if (!nav || !host || [host isKindOfClass:NGGrid.class] || nav.viewControllers.count != 1) return;
+    if (![banner.view isDescendantOfView:host.view]) return;
     BOOL contained = NO;
     for (UIViewController *p = banner; p; p = p.parentViewController) if (p == host) { contained = YES; break; }
     if (!contained) return;
-    UINavigationItem *item = host.navigationItem;
-    NSArray *existing = item.rightBarButtonItems ?: @[];
-    for (UIBarButtonItem *button in existing) if (objc_getAssociatedObject(button, &NGButtonKey)) return;
-    NGAction *target = [NGAction new]; target.nav = nav; target.host = host;
-    UIBarButtonItem *button = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"square.grid.2x2"] style:UIBarButtonItemStylePlain target:target action:@selector(openGrid)];
-    button.accessibilityLabel = @"App grid";
-    objc_setAssociatedObject(button,&NGButtonKey,target,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    item.rightBarButtonItems = [existing arrayByAddingObject:button];
+    UIScrollView *scroll = NGFindScroll(banner.view,host.view);
+    if (!scroll || !scroll.superview || ![scroll isDescendantOfView:host.view] || CGRectGetHeight(scroll.bounds) < 120) return;
+    NGGrid *current = objc_getAssociatedObject(host,&NGGridKey);
+    if (current && current.nativeScroll == scroll &&
+        (current.nativeMode || (current.view.superview == scroll.superview && scroll.alpha == 0))) return;
+    if (objc_getAssociatedObject(host,&NGPendingKey)) return;
+    objc_setAssociatedObject(host,&NGPendingKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIViewController *weakHost = host;
+    __weak UIScrollView *weakScroll = scroll;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *h = weakHost; UIScrollView *sc = weakScroll;
+        if (!h) return;
+        objc_setAssociatedObject(h,&NGPendingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!sc || !sc.superview || !sc.window || h.navigationController.topViewController != h || ![sc isDescendantOfView:h.view]) return;
+        NGGrid *grid = objc_getAssociatedObject(h,&NGGridKey);
+        if (!grid) {
+            // If metadata cannot be read, keep the genuine list accessible.
+            if (NGRead().count == 0) return;
+            grid = [NGGrid new]; grid.host = h;
+            objc_setAssociatedObject(h,&NGGridKey,grid,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [h addChildViewController:grid];
+            [grid mountReplacing:sc];
+            [grid didMoveToParentViewController:h];
+            NSLog(@"[LCNativeGrid %@] Replaced Apps scroll viewport",NGVersion);
+        } else {
+            [grid mountReplacing:sc];
+        }
+    });
 }
 static void (*NGOriginalAppear)(id,SEL,BOOL);
 static void (*NGOriginalLayout)(id,SEL);
-static void NGAppear(id self,SEL cmd,BOOL animated) { NGOriginalAppear(self,cmd,animated); NGAttach(self); }
+static void NGAppear(UIViewController *self,SEL cmd,BOOL animated) {
+    NGOriginalAppear(self,cmd,animated);
+    NGAttach(self);
+    UIViewController *host = self.navigationController.topViewController;
+    NGGrid *grid = host ? objc_getAssociatedObject(host,&NGGridKey) : nil;
+    if (grid) [grid requestReload];
+}
 static void NGLayout(id self,SEL cmd) { NGOriginalLayout(self,cmd); NGAttach(self); }
 static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     Method method = class_getInstanceMethod(cls,selector); if (!method) return NULL;
@@ -265,7 +496,7 @@ static void NGInstall(void) {
     NGOriginalAppear = (void(*)(id,SEL,BOOL))NGHook(cls,@selector(viewDidAppear:),(IMP)NGAppear);
     NGOriginalLayout = (void(*)(id,SEL))NGHook(cls,@selector(viewDidLayoutSubviews),(IMP)NGLayout);
     installed = YES;
-    NSLog(@"[LCNativeGrid] Native banner hooks installed");
+    NSLog(@"[LCNativeGrid %@] Native banner hooks installed",NGVersion);
 }
 __attribute__((constructor)) static void NGStart(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
