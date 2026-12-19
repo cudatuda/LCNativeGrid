@@ -20,4 +20,6 @@ assert "UITableViewStyleInsetGrouped" in src, "Present native inset-grouped Grid
 assert "ellipsis.circle" in src, "Install a native Apps navigation menu button"
 assert "previewForHighlightingContextMenuWithConfiguration" in src, "Use native context-menu icon previews"
 assert "UIRefreshControl" in src, "Support pull-to-refresh"
+assert "adjustedContentInset" in src, "Mirror native scroll insets into the grid"
+assert "setRightBarButtonItems:animated:" in src, "Re-inject the Apps menu after SwiftUI nav updates"
 print("Native launch source invariants passed")

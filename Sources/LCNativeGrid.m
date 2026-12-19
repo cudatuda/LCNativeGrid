@@ -21,6 +21,9 @@ static NSString *const NGPrefHaptics = @"LCNativeGrid.haptics";
 static NSString *const NGNavItemID = @"LCNativeGrid.menu";
 static char NGGridKey, NGPendingKey;
 static NSString *const NGVersion = @"0.4.0";
+static NSInteger const NGNavItemTag = 0x4E47;
+static __weak NGGrid *NGCurrentGrid;
+static BOOL NGInstallingNav;
 
 static id NGGet(id obj, NSString *name) {
     SEL s = NSSelectorFromString(name);
@@ -44,7 +47,7 @@ static NSString *NGNonempty(id value) {
 static NSUserDefaults *NGPrefs(void) { return NSUserDefaults.standardUserDefaults; }
 static void NGRegisterDefaults(void) {
     [NGPrefs() registerDefaults:@{
-        NGPrefPortraitColumns: @0,
+        NGPrefPortraitColumns: @4,
         NGPrefLandscapeColumns: @0,
         NGPrefIconScale: @1,
         NGPrefSpacing: @1,
@@ -490,6 +493,8 @@ static UIImage *NGIcon(NGEntry *entry) {
 @property(nonatomic) CGFloat keyboardOverlap;
 @property(nonatomic,strong) UIRefreshControl *refresh;
 @property(nonatomic,strong) UIBarButtonItem *menuButton;
+@property(nonatomic) BOOL didApplyInitialOffset;
+@property(nonatomic) CGFloat appliedTopInset;
 - (void)mountReplacing:(UIScrollView *)scroll;
 - (void)requestReload;
 - (void)showGrid;
@@ -714,15 +719,15 @@ static UIImage *NGIcon(NGEntry *entry) {
 - (NSInteger)columnCountForWidth:(CGFloat)width {
     NSInteger stored = [NGPrefs() integerForKey:[self usesWideLayout] ? NGPrefLandscapeColumns : NGPrefPortraitColumns];
     if (stored >= 3) return stored;
-    CGFloat minWidth = [self usesWideLayout] ? 84 : 76;
+    // iPhone portrait Auto matches the Home Screen: 4 icons per row.
+    if (![self usesWideLayout]) return 4;
+    CGFloat minWidth = 84;
     NSInteger scale = [NGPrefs() integerForKey:NGPrefIconScale];
     if (scale == 0) minWidth -= 8;
     if (scale == 2) minWidth += 10;
     NSInteger cols = (NSInteger)floor(MAX(width, minWidth) / minWidth);
-    NSInteger minCols = [self usesWideLayout] ? 5 : 3;
-    NSInteger maxCols = [self usesWideLayout] ? 10 : 6;
-    if (cols < minCols) cols = minCols;
-    if (cols > maxCols) cols = maxCols;
+    if (cols < 5) cols = 5;
+    if (cols > 10) cols = 10;
     return cols;
 }
 - (CGFloat)iconSizeForWidth:(CGFloat)width {
@@ -736,25 +741,50 @@ static UIImage *NGIcon(NGEntry *entry) {
     NSInteger spacing = [NGPrefs() integerForKey:NGPrefSpacing];
     return spacing == 0 ? 6 : (spacing == 2 ? 18 : 12);
 }
+- (UIEdgeInsets)mirroredGridInsets {
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    UIEdgeInsets native = self.nativeScroll ? self.nativeScroll.adjustedContentInset : UIEdgeInsetsZero;
+    // Nested sibling scroll views often receive adjustedContentInset.top == 0.
+    // Mirror the native list / safe area without adding the same inset twice.
+    CGFloat top = MAX(safe.top, native.top);
+    CGFloat bottom = MAX(safe.bottom, native.bottom) + self.keyboardOverlap;
+    if (top < 1 && self.host.navigationController.navigationBar && !self.host.navigationController.navigationBarHidden) {
+        CGRect bar = [self.view convertRect:self.host.navigationController.navigationBar.bounds fromView:self.host.navigationController.navigationBar];
+        top = MAX(top, CGRectGetMaxY(bar));
+    }
+    return UIEdgeInsetsMake(MAX(0, top), 0, MAX(0, bottom), 0);
+}
+- (void)syncGridInsetsResetOffset:(BOOL)resetOffset {
+    UIEdgeInsets inset = [self mirroredGridInsets];
+    UIEdgeInsets current = self.grid.contentInset;
+    BOOL insetChanged = fabs(current.top - inset.top) > 0.5 || fabs(current.bottom - inset.bottom) > 0.5;
+    BOOL atTop = self.grid.contentOffset.y <= -self.appliedTopInset + 1.5;
+    if (insetChanged) {
+        self.grid.contentInset = inset;
+        self.grid.scrollIndicatorInsets = inset;
+    }
+    BOOL shouldReset = resetOffset || !self.didApplyInitialOffset || (insetChanged && atTop);
+    if (shouldReset && !self.grid.dragging && !self.grid.decelerating && !self.refresh.refreshing) {
+        [self.grid setContentOffset:CGPointMake(self.grid.contentOffset.x, -self.grid.adjustedContentInset.top) animated:NO];
+        self.didApplyInitialOffset = YES;
+    }
+    self.appliedTopInset = inset.top;
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    CGRect b = self.view.bounds; UIEdgeInsets insets = self.view.safeAreaInsets;
-    CGFloat top = 8;
-    CGRect next = CGRectMake(insets.left+8, top, MAX(0, b.size.width-insets.left-insets.right-16), MAX(0, b.size.height-top-insets.bottom));
+    CGRect b = self.view.bounds; UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGRect next = CGRectMake(safe.left+8, 0, MAX(0, b.size.width-safe.left-safe.right-16), MAX(0, b.size.height));
     if (fabs(self.grid.frame.size.width - next.size.width) > 0.5) [self.grid.collectionViewLayout invalidateLayout];
     self.grid.frame = next;
-    self.empty.frame = CGRectMake(insets.left+24, top+24, MAX(0, b.size.width-insets.left-insets.right-48), 120);
+    [self syncGridInsetsResetOffset:NO];
+    CGFloat emptyTop = self.appliedTopInset + 24;
+    self.empty.frame = CGRectMake(safe.left+24, emptyTop, MAX(0, b.size.width-safe.left-safe.right-48), 120);
     self.launchOverlay.frame = self.view.bounds;
     self.launchSpinner.center = CGPointMake(CGRectGetMidX(self.launchOverlay.bounds), CGRectGetMidY(self.launchOverlay.bounds));
-    UIEdgeInsets gridInsets = self.grid.contentInset;
-    if (fabs(gridInsets.bottom - self.keyboardOverlap) > 0.5) {
-        gridInsets.bottom = self.keyboardOverlap;
-        self.grid.contentInset = gridInsets;
-        self.grid.scrollIndicatorInsets = gridInsets;
-    }
     UICollectionViewFlowLayout *layout = (UICollectionViewFlowLayout *)self.grid.collectionViewLayout;
     layout.minimumLineSpacing = [self lineSpacing];
     layout.headerReferenceSize = [NGPrefs() boolForKey:NGPrefGrouped] ? CGSizeMake(next.size.width, 34) : CGSizeZero;
+    [self installNavButton];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -951,26 +981,58 @@ static UIImage *NGIcon(NGEntry *entry) {
     UIAction *settings = [UIAction actionWithTitle:@"Grid Settings" image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(__kindof UIAction *a) { [weakSelf showSettings]; }];
     return [UIMenu menuWithTitle:@"Apps" children:@[viewMenu, sortMenu, group, settings]];
 }
-- (void)installNavButton {
-    UINavigationItem *item = self.host.navigationItem;
+- (BOOL)isOurMenuButton:(UIBarButtonItem *)item {
+    return item && (item == self.menuButton || item.tag == NGNavItemTag || [item.accessibilityIdentifier isEqualToString:NGNavItemID]);
+}
+- (NSArray<UINavigationItem *> *)candidateNavigationItems {
+    NSMutableArray<UINavigationItem *> *items = [NSMutableArray new];
+    void (^add)(UINavigationItem *) = ^(UINavigationItem *item) {
+        if (item && ![items containsObject:item]) [items addObject:item];
+    };
+    UINavigationController *nav = self.host.navigationController;
+    add(nav.navigationBar.topItem);
+    add(nav.navigationBar.items.lastObject);
+    add(nav.topViewController.navigationItem);
+    add(self.host.navigationItem);
+    return items;
+}
+- (void)installNavButtonOnItem:(UINavigationItem *)item {
     if (!item) return;
+    NSMutableArray *items = [item.rightBarButtonItems mutableCopy] ?: [NSMutableArray new];
+    if (item.rightBarButtonItem && items.count == 0) [items addObject:item.rightBarButtonItem];
+    NSMutableArray *cleaned = [NSMutableArray new];
+    BOOL present = NO;
+    for (UIBarButtonItem *existing in items) {
+        if ([self isOurMenuButton:existing]) {
+            if (present) continue;
+            present = YES;
+            [cleaned addObject:self.menuButton];
+            continue;
+        }
+        [cleaned addObject:existing];
+    }
+    if (!present) [cleaned addObject:self.menuButton];
+    if (present && cleaned.count == items.count) {
+        BOOL same = YES;
+        for (NSUInteger i = 0; i < cleaned.count; i++) if (cleaned[i] != items[i]) { same = NO; break; }
+        if (same) return;
+    }
+    item.rightBarButtonItems = cleaned;
+}
+- (void)installNavButton {
+    if (NGInstallingNav) return;
+    NGCurrentGrid = self;
     if (!self.menuButton) {
         self.menuButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"] menu:[self appsMenu]];
         self.menuButton.accessibilityIdentifier = NGNavItemID;
         self.menuButton.accessibilityLabel = @"Grid options";
+        self.menuButton.tag = NGNavItemTag;
     } else {
         self.menuButton.menu = [self appsMenu];
     }
-    NSMutableArray *items = [item.rightBarButtonItems mutableCopy] ?: [NSMutableArray new];
-    if (item.rightBarButtonItem && items.count == 0) [items addObject:item.rightBarButtonItem];
-    BOOL present = NO;
-    for (UIBarButtonItem *existing in items) {
-        if ([existing.accessibilityIdentifier isEqualToString:NGNavItemID]) { present = YES; break; }
-    }
-    if (!present) {
-        [items addObject:self.menuButton];
-        item.rightBarButtonItems = items;
-    }
+    NGInstallingNav = YES;
+    for (UINavigationItem *item in [self candidateNavigationItems]) [self installNavButtonOnItem:item];
+    NGInstallingNav = NO;
 }
 - (void)restoreNativeScroll {
     UIScrollView *scroll = self.nativeScroll;
@@ -1028,12 +1090,15 @@ static UIImage *NGIcon(NGEntry *entry) {
         self.scrollConstraints = @[leading, trailing, top, bottom];
         [NSLayoutConstraint activateConstraints:self.scrollConstraints];
         self.constrainedScroll = scroll;
+        self.didApplyInitialOffset = NO;
     }
     if (self.returnGesture) { [scroll removeGestureRecognizer:self.returnGesture]; self.returnGesture = nil; }
     scroll.accessibilityElementsHidden = YES;
     self.view.hidden = NO;
+    [self syncGridInsetsResetOffset:YES];
     [self syncNativeSearch];
     [self requestReload];
+    [self installNavButton];
 }
 - (void)showLaunchIndicator {
     self.launchOverlay.hidden = NO;
@@ -1423,9 +1488,47 @@ static IMP NGHook(Class cls, SEL selector, IMP replacement) {
     return original;
 }
 
+static void (*NGOriginalSetRightItems)(id,SEL,NSArray *,BOOL);
+static void (*NGOriginalSetRightItemsPlain)(id,SEL,NSArray *);
+static void (*NGOriginalSetRightItem)(id,SEL,UIBarButtonItem *,BOOL);
+static void NGReinjectNavButton(void) {
+    if (NGInstallingNav) return;
+    NGGrid *grid = NGCurrentGrid;
+    if (!grid || !grid.host.viewIfLoaded.window) return;
+    if (grid.host.navigationController.topViewController != grid.host) return;
+    [grid installNavButton];
+}
+static void NGSetRightItems(UINavigationItem *self, SEL cmd, NSArray *items, BOOL animated) {
+    NGOriginalSetRightItems(self, cmd, items, animated);
+    NGReinjectNavButton();
+}
+static void NGSetRightItemsPlain(UINavigationItem *self, SEL cmd, NSArray *items) {
+    NGOriginalSetRightItemsPlain(self, cmd, items);
+    NGReinjectNavButton();
+}
+static void NGSetRightItem(UINavigationItem *self, SEL cmd, UIBarButtonItem *item, BOOL animated) {
+    NGOriginalSetRightItem(self, cmd, item, animated);
+    NGReinjectNavButton();
+}
+static void NGInstallNavHooks(void) {
+    static BOOL hooked = NO;
+    if (hooked) return;
+    Class cls = UINavigationItem.class;
+    if (class_getInstanceMethod(cls, @selector(setRightBarButtonItems:animated:))) {
+        NGOriginalSetRightItems = (void(*)(id,SEL,NSArray *,BOOL))NGHook(cls, @selector(setRightBarButtonItems:animated:), (IMP)NGSetRightItems);
+    }
+    if (class_getInstanceMethod(cls, @selector(setRightBarButtonItems:))) {
+        NGOriginalSetRightItemsPlain = (void(*)(id,SEL,NSArray *))NGHook(cls, @selector(setRightBarButtonItems:), (IMP)NGSetRightItemsPlain);
+    }
+    if (class_getInstanceMethod(cls, @selector(setRightBarButtonItem:animated:))) {
+        NGOriginalSetRightItem = (void(*)(id,SEL,UIBarButtonItem *,BOOL))NGHook(cls, @selector(setRightBarButtonItem:animated:), (IMP)NGSetRightItem);
+    }
+    hooked = YES;
+}
 static void NGInstall(void) {
     static BOOL installed = NO;
     if (installed || !NGHost()) return;
+    NGInstallNavHooks();
     Class cls = NSClassFromString(@"LiveContainerSwiftUI.LCAppBannerViewController");
     if (!cls) cls = NSClassFromString(@"LiveContainer.LCAppBannerViewController");
     if (!cls) cls = NSClassFromString(@"LCAppBannerViewController");
